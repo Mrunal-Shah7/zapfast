@@ -647,7 +647,41 @@ mod backend {
 }
 
 /// AVFoundation on macOS and Media Foundation on Windows, through nokhwa.
-#[cfg(not(target_os = "linux"))]
+/// Android: no camera of its own. Frames will come from the embedding app;
+/// until then a call finds none, as on a machine without a camera.
+#[cfg(target_os = "android")]
+mod backend {
+    use super::{Mode, Pixel};
+
+    pub fn list() -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    pub enum Camera {}
+
+    impl Camera {
+        pub fn open(_id: &str, _budget: (usize, usize), _fps: u32) -> Result<Self, String> {
+            Err("This device has no camera ZapFast can open".to_owned())
+        }
+
+        pub fn mode(&self) -> Mode {
+            match *self {}
+        }
+
+        pub fn read<R>(
+            &mut self,
+            _convert: impl FnOnce(Pixel, &[u8], usize, usize, usize) -> R,
+        ) -> Result<R, String> {
+            match *self {}
+        }
+
+        pub fn stop(&mut self) {
+            match *self {}
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod backend {
     use super::{Mode, Pixel};
     use nokhwa::utils::{
