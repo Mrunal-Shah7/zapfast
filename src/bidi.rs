@@ -1291,6 +1291,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn message_bubbles_follow_the_bidi_algorithm_on_every_row() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
