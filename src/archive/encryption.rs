@@ -372,6 +372,23 @@ mod tests {
             .unwrap()
     }
 
+    /// The core-only build has no OS keyring of its own: with no store
+    /// installed by the embedding app, nothing opens and no key is made.
+    #[cfg(not(feature = "desktop"))]
+    #[test]
+    fn without_an_installed_store_no_archive_opens_and_no_key_is_made() {
+        let directory = directory();
+        let path = directory.path().join("account").join("archive.db");
+        let Err(error) = crate::archive::Archive::open(&path) else {
+            panic!("an archive opened with no secret store installed");
+        };
+        assert!(
+            format!("{error:#}").contains("No secret store is installed for the archive key"),
+            "{error:#}"
+        );
+        assert!(!path.exists());
+    }
+
     #[test]
     fn keyring_unlock_reuses_keys_and_never_replaces_a_missing_key() {
         let directory = directory();
