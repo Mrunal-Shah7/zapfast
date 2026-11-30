@@ -65,6 +65,7 @@ impl Worker {
     }
 
     /// Checks account and chat permissions before starting an account-owned native save picker.
+    #[cfg(feature = "desktop")]
     pub(super) async fn begin_chat_export(
         &mut self,
         request: u64,
@@ -350,6 +351,7 @@ mod tests {
 
     /// Denied exports never open a picker; stale results cannot replace a newer job.
     #[tokio::test]
+    #[cfg(feature = "desktop")]
     async fn withheld_exports_never_open_a_picker_and_stale_callbacks_leave_new_work_alone() {
         let (mut worker, events, _, _) = receipt_tests::worker();
         worker.begin_chat_export(1, "fixture".into(), true).await;

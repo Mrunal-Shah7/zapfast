@@ -1047,6 +1047,7 @@ mod tests {
     /// A stepped recorder keeps recording, but its levels stop asking the
     /// window for frames of their own; unstepped, they ask again.
     #[test]
+    #[cfg(feature = "desktop")]
     fn a_stepped_recorder_records_without_asking_for_frames() {
         let ctx = egui::Context::default();
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));

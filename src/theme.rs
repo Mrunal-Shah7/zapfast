@@ -260,7 +260,7 @@ impl Palette {
     /// The chat list's background. Over a window's material it only darkens
     /// it a little; without one, it is the panel's own colour.
     pub fn sidebar(&self) -> Color32 {
-        if self.vibrant() && crate::backdrop::active() {
+        if self.vibrant() && backdrop_active() {
             self.panel.gamma_multiply(SIDEBAR_TINT)
         } else {
             self.panel
@@ -662,6 +662,14 @@ fn tabular_family(weight: fastframe_fonts::Weight) -> egui::FontFamily {
 }
 
 /// Installs fonts, icons, and base style.
+/// Whether the desktop shows through the window; never without a window.
+fn backdrop_active() -> bool {
+    #[cfg(feature = "desktop")]
+    return crate::backdrop::active();
+    #[cfg(not(feature = "desktop"))]
+    false
+}
+
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     // A size-bounded image loader on top of egui_extras', so a received
@@ -672,6 +680,7 @@ pub fn install(ctx: &egui::Context) {
     // below cannot leave an icon drawn at two sizes without bytes.
     fastframe_icons::install::<Icon>(ctx);
     // The drawn caption buttons' fallback glyphs.
+    #[cfg(feature = "desktop")]
     fastframe_titlebar::install(ctx);
     // Drop the raw bytes and the decoded pixels once a texture is on the GPU.
     // egui keeps all three copies of every image otherwise, and only ever
@@ -1036,7 +1045,7 @@ pub fn icon_button(
         };
         paint_icon(ui, icon, rect, size * scale, tint);
     }
-    #[cfg(any(test, feature = "demo"))]
+    #[cfg(all(feature = "desktop", any(test, feature = "demo")))]
     crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if tooltip.is_empty() {
@@ -1071,7 +1080,7 @@ pub fn circle_button(
         let icon_rect = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
         icon.image(icon_color, icon_size).paint_at(ui, icon_rect);
     }
-    #[cfg(any(test, feature = "demo"))]
+    #[cfg(all(feature = "desktop", any(test, feature = "demo")))]
     crate::ui::focus::name_button(ui.ctx(), tooltip, response.id);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if tooltip.is_empty() {
@@ -1517,6 +1526,7 @@ pub fn preview_macos(ctx: &egui::Context) {
 /// Horizontal clearance for the window's buttons at the left of its top
 /// edge: the traffic lights on macOS, which do not scale with UI zoom, or the
 /// caption buttons ZapFast draws where the desktop puts them on the left.
+#[cfg(feature = "desktop")]
 pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
     if cfg!(target_os = "macos") {
         fastframe_titlebar::footprint(ctx, TOP_BAR_HEIGHT).left
@@ -1532,6 +1542,7 @@ pub fn traffic_light_inset(ctx: &egui::Context) -> f32 {
 /// Whether ZapFast draws the window's title bar itself: on Windows and
 /// Linux when Settings > Appearance > Custom title bar is on
 /// (fastframe-titlebar), or in a layout test's preview of it.
+#[cfg(feature = "desktop")]
 pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
     #[cfg(any(test, feature = "demo"))]
     if ctx.data(|data| {
@@ -1547,6 +1558,7 @@ pub fn drawn_titlebar(ctx: &egui::Context) -> bool {
 /// Whether the headers run to the window's top edge and share it with the
 /// window's buttons: macOS's hidden title bar, or the one ZapFast draws.
 /// Status banners then go under the open chat's header, not across the top.
+#[cfg(feature = "desktop")]
 pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
     macos_chrome(ctx) || drawn_titlebar(ctx)
 }
@@ -1555,6 +1567,7 @@ pub fn chrome_in_headers(ctx: &egui::Context) -> bool {
 /// edge, beside a header [`TOP_BAR_HEIGHT`] tall. Zero on macOS (the traffic
 /// lights are [`traffic_light_inset`]), under the desktop's own title bar,
 /// and in full screen.
+#[cfg(feature = "desktop")]
 pub fn caption_footprint(ctx: &egui::Context) -> fastframe_titlebar::Footprint {
     #[cfg(any(test, feature = "demo"))]
     if let Some(preview) =
@@ -1584,6 +1597,7 @@ fn titlebar_preview_id() -> egui::Id {
 /// must not change, so only the room they take is previewed here; the demo
 /// binary's `--demo-titlebar` makes the choice for real.
 #[cfg(any(test, feature = "demo"))]
+#[cfg(feature = "desktop")]
 pub fn preview_titlebar(ctx: &egui::Context, footprint: fastframe_titlebar::Footprint) {
     ctx.data_mut(|data| data.insert_temp(titlebar_preview_id(), footprint));
 }

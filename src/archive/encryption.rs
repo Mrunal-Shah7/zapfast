@@ -138,6 +138,16 @@ fn identity_for(parent: &Path) -> Result<String> {
     ))
 }
 
+/// The store the embedding app installed through `keyring-core`. With none,
+/// the archive does not open and no key is made.
+#[cfg(not(feature = "desktop"))]
+fn platform_store() -> Result<std::sync::Arc<dyn CredentialStoreApi>> {
+    keyring_core::get_default_store()
+        .map(|store| store as std::sync::Arc<dyn CredentialStoreApi>)
+        .context("No secret store is installed for the archive key")
+}
+
+#[cfg(feature = "desktop")]
 fn platform_store() -> Result<std::sync::Arc<dyn CredentialStoreApi>> {
     #[cfg(target_os = "linux")]
     let store = zbus_secret_service_keyring_store::Store::new();

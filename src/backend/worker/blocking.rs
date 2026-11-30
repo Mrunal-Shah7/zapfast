@@ -233,6 +233,7 @@ mod tests {
     const PEER: &str = "15550002222@s.whatsapp.net";
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn blocked_contact_mapping_never_exposes_a_locked_contact_between_events() {
         for blocked in [false, true] {
             let (mut worker, events, _, _) = super::super::receipt_tests::worker();

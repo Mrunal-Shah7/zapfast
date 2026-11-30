@@ -97,6 +97,12 @@ mod clock_preference {
 
     /// GNOME keeps its own clock format, independent of the locale. It is
     /// read through the desktop portal, which works inside a Flatpak too.
+    #[cfg(not(feature = "desktop"))]
+    fn gnome() -> Option<bool> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
     fn gnome() -> Option<bool> {
         if !fastframe_desktop::is_gnome() {
             return None;

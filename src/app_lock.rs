@@ -224,6 +224,7 @@ fn run(work: Work) -> Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deferred {
     /// A clicked notification's message, with its account.
+    #[cfg(feature = "desktop")]
     Message(crate::notify::NotificationTarget),
     /// A chat a link named, with the text it carried.
     Chat(crate::target::Request),
