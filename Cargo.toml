@@ -352,7 +352,6 @@ png = "0.18"
 # Finds and triggers application menu items in the menu test.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu", "NSMenuItem"] }
 
-# AppKit menus run on the main thread, which libtest does not test on.
 [[test]]
 name = "packaging_macos"
 required-features = ["desktop"]
@@ -361,6 +360,7 @@ required-features = ["desktop"]
 name = "update_flags"
 required-features = ["desktop"]
 
+# AppKit menus run on the main thread, which libtest does not test on.
 [[test]]
 name = "macos_menu"
 required-features = ["desktop"]
