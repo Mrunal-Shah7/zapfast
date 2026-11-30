@@ -17,6 +17,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "zapfast"
 path = "src/main.rs"
+required-features = ["desktop"]
 
 [dependencies]
 anyhow = "1"
@@ -43,13 +44,13 @@ log = "0.4"
 directories = "6"
 # UI framework. glow avoids the larger wgpu dependency. The clipboard is a
 # feature of its own since 0.37.
-eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"] }
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "glow", "default_fonts", "links", "wayland", "x11", "persistence"], optional = true }
 # egui 0.37 bundles its monochrome emoji faces only behind
 # `monochrome_emoji_fonts`. fastframe-emoji paints the colour picture over
 # their glyphs, which give each emoji its width and stand in while a picture
 # is drawn. eframe's `system_fonts` and epaint's `color_fonts` stay off, so
 # egui never draws a colour emoji of its own under fastframe-emoji's.
-egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts", "serde"] }
 egui_extras = { version = "0.37.0", features = ["file", "image", "svg", "webp", "gif"] }
 # Reads the colour emoji font's bitmaps for the demo tour's GIF fixtures. Keep
 # skrifa aligned with epaint to avoid compiling two versions.
@@ -126,12 +127,12 @@ unicode-bidi = "0.3.18"
 # Canonical decomposition for accent-insensitive chat/contact search.
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 # Opens downloaded attachments in their default desktop apps.
-open = "5"
+open = { version = "5", optional = true }
 # File picker, clipboard images, and MIME detection for attachments. Clipboard
 # text support is already included through egui-winit, and MIME detection
 # through egui_extras.
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
-arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"], optional = true }
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"], optional = true }
 mime_guess2 = "2"
 # Emoji names, groups, and shortcodes for picker search.
 emojis = "0.9"
@@ -201,30 +202,30 @@ fastframe-theme = { git = "https://github.com/crmne/fastframe", rev = "2695806e7
 # Logs to stderr and a per-run file, and records panics without their payload.
 fastframe-log = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
 # The tray item: StatusNotifier on Linux, tray-icon on Windows and macOS.
-fastframe-tray = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # Keeps ZapFast running without a window, remembers its geometry, recovers it
 # off screen, and brings it forward on niri.
-fastframe-shell = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # Window chrome: centres the macOS traffic lights on ZapFast's own header and
 # lets its headers move the window.
-fastframe-titlebar = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-titlebar = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # One running copy per user: the lock, and the channel a second launch uses.
-fastframe-instance = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # The wheel step, and on Linux touchpad scale, glide and axis lock.
 fastframe-scroll = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
 # The desktop entry name (Flatpak-aware), the GNOME check, and GNOME's clock
 # format through the desktop portal.
-fastframe-desktop = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-desktop = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # Process-wide Dock icon and unread badge, plus the Windows taskbar overlay.
-fastframe-dock = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-dock = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # Starting in the tray at login: XDG autostart or the background portal,
 # SMAppService with the bundled agent, the Windows Run key.
-fastframe-autostart = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # One native notification API for delivery, permissions, clicks and withdrawal.
-fastframe-notifications = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # Sleep and wake as the system reports them, so the link reconnects after a
 # wake (Linux and Windows).
-fastframe-power = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
+fastframe-power = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", optional = true }
 # Saves that are never half written: settings and the chosen wallpaper.
 fastframe-file = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
 # Every sound and recording: one device stream that idles while nothing plays,
@@ -233,7 +234,7 @@ fastframe-file = { git = "https://github.com/crmne/fastframe", rev = "2695806e77
 # clang.
 fastframe-audio = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453" }
 # Self-update from GitHub releases with signed checksums, a helper and rollback.
-fastframe-update = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", features = ["reqwest"] }
+fastframe-update = { git = "https://github.com/crmne/fastframe", rev = "2695806e77619ae4d71d91ac661c228f9e9d2453", features = ["reqwest"], optional = true }
 
 [patch.crates-io]
 # crmne/egui apps-0.37, shared with Spotifast, RekordFlash and TonePush: egui
@@ -301,19 +302,19 @@ raw-window-handle = "0.6"
 # selection belongs to winit's event loop, which eframe keeps for the next
 # window without dispatching it (see src/clipboard.rs). Pure Rust, no native
 # library.
-wl-clipboard-rs = "0.9"
+wl-clipboard-rs = { version = "0.9", optional = true }
 # winit draws the window's frame itself where the compositor will not, as
 # GNOME on Wayland does not: Adwaita-style rounded corners, title and
 # buttons. eframe without its default features leaves winit with only a
 # plain, square grey frame there (#397). The feature applies to eframe's
 # winit, the fork in [patch.crates-io].
-winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"] }
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 # The application menu bar, built with tray-icon's muda at the version
 # fastframe-tray uses.
-tray-icon = { version = "0.27", default-features = false }
+tray-icon = { version = "0.27", default-features = false, optional = true }
 # AppKit calls for the application menus and editing commands on the main thread.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSGraphics", "NSResponder", "NSText", "NSView", "NSVisualEffectView", "NSWindow"] }
@@ -353,12 +354,25 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu
 
 # AppKit menus run on the main thread, which libtest does not test on.
 [[test]]
+name = "packaging_macos"
+required-features = ["desktop"]
+
+[[test]]
+name = "update_flags"
+required-features = ["desktop"]
+
+[[test]]
 name = "macos_menu"
+required-features = ["desktop"]
 harness = false
 
 [features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:open", "dep:rfd", "dep:arboard", "dep:fastframe-tray", "dep:fastframe-shell", "dep:fastframe-titlebar", "dep:fastframe-instance", "dep:fastframe-desktop", "dep:fastframe-dock", "dep:fastframe-autostart", "dep:fastframe-notifications", "dep:fastframe-power", "dep:fastframe-update", "dep:wl-clipboard-rs", "dep:winit", "dep:tray-icon"]
+# The library without desktop UI or integration code, for embedding (Android).
+core = []
 # Sample data, layout tests, and screenshots. Not used in release builds.
-demo = []
+demo = ["desktop"]
 
 [profile.release]
 lto = "thin"
