@@ -1945,6 +1945,7 @@ impl Backend {
 
     /// Wake an offline demo when its local preview worker finishes.
     #[cfg(any(test, feature = "demo"))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn attach_demo_window(&self, ctx: &egui::Context) {
         self.demo_waker.attach(ctx);
     }

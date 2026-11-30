@@ -3295,6 +3295,7 @@ pub enum Action {
     /// Scrolls the open chat by about a page, or to the top of its history.
     ScrollPage(Scroll),
     /// Moves the open chat's current message, from its focused message list.
+    #[cfg(feature = "desktop")]
     MessageCursor(crate::ui::list_nav::Step),
     /// Gives the open chat's message list keyboard focus.
     FocusMessages,

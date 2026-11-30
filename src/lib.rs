@@ -1,16 +1,29 @@
 //! ZapFast internals exposed for diagnostics and tests.
 
+// Helpers only the window calls.
+#![cfg_attr(not(feature = "desktop"), allow(dead_code))]
+
+#[cfg(feature = "desktop")]
 pub mod a11y;
+#[cfg(feature = "desktop")]
 pub mod account;
 pub mod animation;
+#[cfg(feature = "desktop")]
 pub mod announcer;
+#[cfg(feature = "desktop")]
+pub mod app;
+#[cfg(not(feature = "desktop"))]
+#[path = "app_core.rs"]
 pub mod app;
 pub mod app_lock;
 #[cfg(target_os = "linux")]
+#[cfg(feature = "desktop")]
 pub mod appearance;
 pub mod archive;
 pub mod audio;
+#[cfg(feature = "desktop")]
 pub mod autostart;
+#[cfg(feature = "desktop")]
 pub mod backdrop;
 pub mod backend;
 pub mod bidi;
@@ -22,10 +35,12 @@ pub mod call_tones;
 pub mod calls;
 pub mod camera;
 #[cfg(target_os = "linux")]
+#[cfg(feature = "desktop")]
 pub mod clipboard;
 #[cfg(not(feature = "desktop"))]
 mod core_waker;
 #[cfg(any(test, feature = "demo"))]
+#[cfg(feature = "desktop")]
 pub mod demo;
 pub mod diagnostics;
 pub mod emoji;
@@ -37,15 +52,19 @@ pub mod image_preview;
 pub mod ime;
 pub mod lottie;
 #[cfg(target_os = "macos")]
+#[cfg(feature = "desktop")]
 pub mod macos;
 pub mod markup;
+#[cfg(feature = "desktop")]
 pub mod media_pause;
 pub mod mentions;
 pub mod model;
 pub mod motion;
 pub mod nav;
 pub mod new_group;
+#[cfg(feature = "desktop")]
 pub mod notify;
+#[cfg(feature = "desktop")]
 pub mod opener;
 pub mod paths;
 pub mod privacy;
@@ -54,6 +73,7 @@ pub mod qr;
 pub mod safety;
 pub mod settings;
 pub mod shared;
+#[cfg(feature = "desktop")]
 pub mod single_instance;
 pub mod sticker_meta;
 pub mod sticker_search;
@@ -62,7 +82,9 @@ pub mod theme;
 pub mod timestretch;
 pub mod transcript;
 pub mod transport;
+#[cfg(feature = "desktop")]
 pub mod ui;
+#[cfg(feature = "desktop")]
 pub mod updates;
 pub mod util;
 pub mod video;

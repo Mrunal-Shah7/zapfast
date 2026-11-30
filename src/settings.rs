@@ -662,6 +662,7 @@ impl Settings {
 
     /// The remembered window geometry for the next window. A size or
     /// position counts only when both of its values are there.
+    #[cfg(feature = "desktop")]
     pub fn window_geometry(&self) -> fastframe_shell::window::Geometry {
         fastframe_shell::window::Geometry {
             size: self
@@ -674,6 +675,7 @@ impl Settings {
     }
 
     /// Stores the window geometry in the settings' own fields.
+    #[cfg(feature = "desktop")]
     pub fn set_window_geometry(&mut self, geometry: fastframe_shell::window::Geometry) {
         (self.window_width, self.window_height) = geometry.size.map(|[w, h]| (w, h)).unzip();
         (self.window_x, self.window_y) = geometry.position.map(|[x, y]| (x, y)).unzip();
@@ -1095,6 +1097,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop")]
     fn the_window_geometry_defaults_to_unset() {
         // Files written before the window was remembered open with the
         // default size.
@@ -1123,6 +1126,7 @@ mod tests {
     /// The geometry fastframe-shell remembers lands in the settings' own
     /// fields and comes back from a saved file unchanged.
     #[test]
+    #[cfg(feature = "desktop")]
     fn the_window_geometry_round_trips_through_the_settings_file() {
         let geometry = fastframe_shell::window::Geometry {
             size: Some([1280.0, 800.0]),

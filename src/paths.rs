@@ -51,6 +51,7 @@ impl AppDirs {
 
     /// Adopts earlier names, newest first, without replacing existing data.
     /// Call only after acquiring the instance guard, and never for demo runs.
+    #[cfg(feature = "desktop")]
     pub fn adopt_previous_names(&self) -> std::io::Result<()> {
         for name in ["fastsapp", "fastwhatsapp"] {
             if let Some(old) = Self::of(name) {
