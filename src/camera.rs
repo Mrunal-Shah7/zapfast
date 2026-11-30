@@ -646,7 +646,6 @@ mod backend {
     }
 }
 
-/// AVFoundation on macOS and Media Foundation on Windows, through nokhwa.
 /// Android: no camera of its own. Frames will come from the embedding app;
 /// until then a call finds none, as on a machine without a camera.
 #[cfg(target_os = "android")]
@@ -681,6 +680,7 @@ mod backend {
     }
 }
 
+/// AVFoundation on macOS and Media Foundation on Windows, through nokhwa.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod backend {
     use super::{Mode, Pixel};

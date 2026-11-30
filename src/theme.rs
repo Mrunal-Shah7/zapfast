@@ -661,7 +661,6 @@ fn tabular_family(weight: fastframe_fonts::Weight) -> egui::FontFamily {
     egui::FontFamily::Name(format!("zapfast-tabular-{}", weight.name()).into())
 }
 
-/// Installs fonts, icons, and base style.
 /// Whether the desktop shows through the window; never without a window.
 fn backdrop_active() -> bool {
     #[cfg(feature = "desktop")]
@@ -670,6 +669,7 @@ fn backdrop_active() -> bool {
     false
 }
 
+/// Installs fonts, icons, and base style.
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     // A size-bounded image loader on top of egui_extras', so a received
