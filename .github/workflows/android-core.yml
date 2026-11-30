@@ -1,0 +1,59 @@
+# Checks the core-only build (no desktop UI or integration code) that ZapFast for Android embeds. This workflow
+# exists only in this fork; upstream's ci.yml checks the desktop build on the same pull requests.
+name: android-core
+
+on:
+  pull_request:
+    branches: [android-core]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Superseded pull-request runs are cancelled.
+concurrency:
+  group: android-core-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NDK_VERSION: 30.0.16248370
+  CARGO_NDK_VERSION: 4.1.2
+
+jobs:
+  android:
+    name: core-only build (arm64-v8a, x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml pins the compiler but names no Android targets.
+      - name: Install the toolchain and the Android targets
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # CMake's Android support (libopus, through whatsapp-rust) reads ANDROID_NDK_HOME.
+      - name: Install the Android NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - run: cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
+      - name: Build the core-only library
+        run: cargo ndk -t arm64-v8a -t x86_64 -P 31 build --release --lib --locked --no-default-features --features core
+
+  core-tests:
+    name: core-only clippy and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # The audio code stays in the core-only build; cpal's Linux backends need these.
+      - name: Install the Linux build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpipewire-0.3-dev clang libclang-dev cmake
+      - run: cargo clippy --locked --all-targets --no-default-features --features core -- -D warnings
+      - run: cargo test --locked --no-default-features --features core
