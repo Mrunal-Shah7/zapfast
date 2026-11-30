@@ -23,6 +23,8 @@ pub mod calls;
 pub mod camera;
 #[cfg(target_os = "linux")]
 pub mod clipboard;
+#[cfg(not(feature = "desktop"))]
+mod core_waker;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;
 pub mod diagnostics;
