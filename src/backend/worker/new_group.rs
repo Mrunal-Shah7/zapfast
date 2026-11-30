@@ -17,6 +17,7 @@ use whatsapp_rust::{GroupCreateOptions, GroupError, GroupParticipant, GroupParti
 impl Worker {
     /// Asks for a picture for a group being created and stages it as the
     /// JPEG a group photo is (a centred square, 640 pixels at most).
+    #[cfg(feature = "desktop")]
     pub(super) fn pick_new_group_picture(&mut self) {
         let dir = self.dirs.media_cache_dir();
         let events = self.events.clone();

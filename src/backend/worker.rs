@@ -7623,6 +7623,7 @@ impl Worker {
                     self.stop_chat_export().await;
                 }
             }
+            #[cfg(feature = "desktop")]
             Command::ExportChat {
                 request,
                 chat,
@@ -7783,6 +7784,7 @@ impl Worker {
                     )),
                 }
             }
+            #[cfg(feature = "desktop")]
             Command::PickFiles { chat, documents } => {
                 let commands = self.commands.clone();
                 tokio::task::spawn_blocking(move || {
@@ -7919,6 +7921,7 @@ impl Worker {
                 }
                 self.emit_chat(&chat);
             }
+            #[cfg(feature = "desktop")]
             Command::PickChatSound(chat) => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -7933,6 +7936,7 @@ impl Worker {
                     }
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::PickDownloadFolder => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -7946,6 +7950,7 @@ impl Worker {
                     }
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::PickWallpaperImage => {
                 let dirs = self.dirs.clone();
                 let events = self.events.clone();
@@ -7965,6 +7970,7 @@ impl Worker {
             }
             Command::RemoveWallpaperImage => crate::wallpaper::remove(&self.dirs.state),
             Command::SetProfile { name, about } => self.set_profile(name, about),
+            #[cfg(feature = "desktop")]
             Command::PickProfilePicture => {
                 let commands = self.commands.clone();
                 let events = self.events.clone();
@@ -8034,6 +8040,7 @@ impl Worker {
                 change,
             } => self.change_group_member(chat, member, change),
             Command::GroupManaged { chat, answer } => self.group_managed(chat, answer),
+            #[cfg(feature = "desktop")]
             Command::PickGroupPicture(chat) => {
                 if !self.may_edit_group(&chat) {
                     return;
@@ -8065,6 +8072,7 @@ impl Worker {
                 });
             }
             Command::SetGroupPicture { chat, jpeg } => self.set_group_picture(chat, jpeg),
+            #[cfg(feature = "desktop")]
             Command::PickNewGroupPicture => self.pick_new_group_picture(),
             Command::CreateGroup {
                 request,
@@ -8120,6 +8128,7 @@ impl Worker {
                 }
                 self.emit(self.me_event());
             }
+            #[cfg(feature = "desktop")]
             Command::PickNotificationSound { mention } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8134,6 +8143,7 @@ impl Worker {
                     }
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::SaveAttachmentAs { source, name } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8172,6 +8182,7 @@ impl Worker {
                 card,
                 path,
             } => self.attachment_missing(&chat, &message, card, &path),
+            #[cfg(feature = "desktop")]
             Command::OpenLog(path) => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8182,6 +8193,7 @@ impl Worker {
                     }
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::SaveAttachments { files } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8235,6 +8247,7 @@ impl Worker {
                     waker.wake();
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::PickStickerPicture => {
                 let commands = self.commands.clone();
                 tokio::task::spawn_blocking(move || {
@@ -8353,6 +8366,7 @@ impl Worker {
             Command::PictureEdited { target, result } => {
                 self.emit(Event::PictureEdited { target, result });
             }
+            #[cfg(feature = "desktop")]
             Command::PickStickerArchive => {
                 let commands = self.commands.clone();
                 let packs = self.packs_dir();
@@ -8645,6 +8659,7 @@ impl Worker {
                 });
                 self.emit(Event::InviteJoined { code, result });
             }
+            #[cfg(feature = "desktop")]
             Command::InspectUpdate => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8658,6 +8673,7 @@ impl Worker {
                     waker.wake();
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::DownloadUpdate { release, source } => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8677,6 +8693,7 @@ impl Worker {
                     waker.wake();
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::InstallUpdate {
                 prepared,
                 arguments,
@@ -8691,6 +8708,7 @@ impl Worker {
                     waker.wake();
                 });
             }
+            #[cfg(feature = "desktop")]
             Command::CheckForUpdates => {
                 let events = self.events.clone();
                 let waker = self.waker.clone();

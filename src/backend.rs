@@ -257,6 +257,7 @@ pub enum Command {
         composing: bool,
     },
     SetChatExportAllowed(bool),
+    #[cfg(feature = "desktop")]
     ExportChat {
         request: u64,
         chat: ChatId,
@@ -484,6 +485,7 @@ pub enum Command {
     },
     /// Selects files with the desktop picker for the composer. `documents`
     /// stages them to go as documents, pictures included.
+    #[cfg(feature = "desktop")]
     PickFiles {
         chat: ChatId,
         documents: bool,
@@ -638,8 +640,10 @@ pub enum Command {
         url: String,
     },
     /// Selects and imports a .wastickers or zip archive.
+    #[cfg(feature = "desktop")]
     PickStickerArchive,
     /// Asks for an audio file to use as a notification sound.
+    #[cfg(feature = "desktop")]
     PickNotificationSound {
         mention: bool,
     },
@@ -649,6 +653,7 @@ pub enum Command {
         sound: Option<crate::settings::NotificationSound>,
     },
     /// Asks for an audio file for one chat's notifications.
+    #[cfg(feature = "desktop")]
     PickChatSound(ChatId),
     /// Stores a chat's own voice message speed.
     SetChatVoiceSpeed {
@@ -671,8 +676,10 @@ pub enum Command {
         result: Result<(String, i64), String>,
     },
     /// Asks for a folder for new downloads.
+    #[cfg(feature = "desktop")]
     PickDownloadFolder,
     /// Asks for a wallpaper image and copies it into the state directory.
+    #[cfg(feature = "desktop")]
     PickWallpaperImage,
     /// Deletes the copied wallpaper image.
     RemoveWallpaperImage,
@@ -682,6 +689,7 @@ pub enum Command {
         about: Option<String>,
     },
     /// Asks for a picture and makes it our profile picture.
+    #[cfg(feature = "desktop")]
     PickProfilePicture,
     /// Internal: a picked picture, cropped and encoded as JPEG.
     SetProfilePicture(Vec<u8>),
@@ -696,6 +704,7 @@ pub enum Command {
         description: String,
     },
     /// Asks for a picture and makes it the group's photo.
+    #[cfg(feature = "desktop")]
     PickGroupPicture(ChatId),
     /// Sets the group's photo to a JPEG, or removes it with `None`.
     SetGroupPicture {
@@ -704,6 +713,7 @@ pub enum Command {
     },
     /// Asks for a picture for a group being created, and answers with
     /// `Event::NewGroupPicture`: cropped and encoded as a group photo is.
+    #[cfg(feature = "desktop")]
     PickNewGroupPicture,
     /// Creates a group with us as its admin, answered by `Event::GroupCreated`.
     /// `members` are canonical chat ids; `picture` a staged JPEG from
@@ -774,6 +784,7 @@ pub enum Command {
     /// established while nothing arrives, so reconnect it now.
     Resumed,
     /// Asks where to save a copy of an attachment, then copies it there.
+    #[cfg(feature = "desktop")]
     SaveAttachmentAs {
         source: std::path::PathBuf,
         name: String,
@@ -788,8 +799,10 @@ pub enum Command {
     },
     /// Opens the log, or shows it in its folder, off the interface thread;
     /// only a failure reports back.
+    #[cfg(feature = "desktop")]
     OpenLog(PathBuf),
     /// Asks for one folder, then saves every named attachment into it.
+    #[cfg(feature = "desktop")]
     SaveAttachments {
         files: Vec<(std::path::PathBuf, String)>,
     },
@@ -823,6 +836,7 @@ pub enum Command {
         dir: PathBuf,
     },
     /// Chooses a picture to make a sticker from.
+    #[cfg(feature = "desktop")]
     PickStickerPicture,
     /// Internal: the chosen picture, its size, and whether it has see-through
     /// pixels; or an empty error when the choice was cancelled.
@@ -1208,12 +1222,16 @@ pub enum Command {
         result: Result<(ChatId, bool), String>,
     },
     /// Ask GitHub whether a newer release exists.
+    #[cfg(feature = "desktop")]
     CheckForUpdates,
+    #[cfg(feature = "desktop")]
     InspectUpdate,
+    #[cfg(feature = "desktop")]
     DownloadUpdate {
         release: crate::updates::Release,
         source: crate::updates::Source,
     },
+    #[cfg(feature = "desktop")]
     InstallUpdate {
         prepared: Box<crate::updates::Prepared>,
         arguments: Vec<String>,
@@ -1616,16 +1634,21 @@ pub enum Event {
     /// A decoded image ready to be written to the clipboard on the interface thread.
     ClipboardImage(Result<crate::model::DecodedImage, String>),
     /// A newer release than this build exists.
+    #[cfg(feature = "desktop")]
     UpdateAvailable {
         version: String,
         url: String,
     },
+    #[cfg(feature = "desktop")]
     UpdateSupport(Result<crate::updates::Installation, String>),
+    #[cfg(feature = "desktop")]
     UpdateProgress {
         received: u64,
         total: u64,
     },
+    #[cfg(feature = "desktop")]
     UpdateDownloaded(Result<Box<crate::updates::Prepared>, String>),
+    #[cfg(feature = "desktop")]
     UpdateInstalling(Result<(), String>),
     /// A send was refused before anything left this computer. It returns
     /// what was being sent so the user loses neither text nor a recording.
