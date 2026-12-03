@@ -12,10 +12,13 @@
 //! `Command::Resumed`), and the worker reconnects then. The worker's tick
 //! also asks this watch and reconnects through the library when it says so:
 //!
-//! - Did the machine sleep since the last tick? Only asked on macOS, where
-//!   the wake is not reported yet. The wall clock keeps running through a
-//!   suspend, while the monotonic clock behind [`Instant`] stops there
-//!   (`CLOCK_UPTIME_RAW`).
+//! - Did the machine sleep since the last tick? Only asked on macOS and other
+//!   systems that neither report the wake nor are Android. The wall clock
+//!   keeps running through a suspend, while the monotonic clock behind
+//!   [`Instant`] stops there (`CLOCK_UPTIME_RAW`). Android's CPU sleeps
+//!   between packets as a matter of course, so there a gap between the clocks
+//!   is not a machine sleep, and reconnecting after every one would drop a
+//!   working link many times an hour.
 //! - Has nothing at all arrived for longer than a working link allows? The
 //!   library pings an idle link every 15 to 30 seconds, so its answers alone
 //!   keep the received-frame counter moving. A network change can wedge a
@@ -52,7 +55,8 @@ pub(super) enum Verdict {
 
 pub(super) struct LinkWatch {
     /// Whether a wall clock running ahead of the monotonic one counts as a
-    /// sleep: only where the system does not report the wake.
+    /// sleep: only where the system neither reports the wake nor is Android
+    /// ([`clock_check_on`]).
     clock_check: bool,
     /// The two clocks at the previous tick.
     last_tick: Option<(Instant, SystemTime)>,
@@ -63,15 +67,21 @@ pub(super) struct LinkWatch {
 impl Default for LinkWatch {
     fn default() -> Self {
         Self {
-            clock_check: !RESUME_REPORTED,
+            clock_check: clock_check_on(std::env::consts::OS),
             last_tick: None,
             frames: None,
         }
     }
 }
 
-/// Whether fastframe-power reports the wake on this platform.
-const RESUME_REPORTED: bool = cfg!(any(target_os = "linux", target_os = "windows"));
+/// Whether the clocks are compared on this operating system. Linux and
+/// Windows report the wake (fastframe-power's `Event::Resumed`), so they need
+/// no guess. On Android the CPU sleeps between packets as a matter of course:
+/// a gap between the clocks is not a machine sleep, and the silence and
+/// lost-socket checks still catch a wedged link.
+fn clock_check_on(os: &str) -> bool {
+    !matches!(os, "linux" | "windows" | "android")
+}
 
 impl LinkWatch {
     /// Checks the link at a tick. `frames_received` is the library's
@@ -278,7 +288,18 @@ mod tests {
         clocks.awake(TICK);
         clocks.suspend(Duration::from_secs(1_560));
         assert_eq!(clocks.check(&mut watch, Some(2)), Verdict::Healthy);
-        assert_eq!(LinkWatch::default().clock_check, !RESUME_REPORTED);
+        assert_eq!(
+            LinkWatch::default().clock_check,
+            clock_check_on(std::env::consts::OS)
+        );
+    }
+
+    #[test]
+    fn the_clock_check_is_off_where_wakes_are_reported_and_on_android() {
+        assert!(!clock_check_on("linux"));
+        assert!(!clock_check_on("windows"));
+        assert!(!clock_check_on("android"));
+        assert!(clock_check_on("macos"));
     }
 
     #[test]
