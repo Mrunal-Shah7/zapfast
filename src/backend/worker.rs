@@ -808,8 +808,15 @@ fn registered_number(typed: &str, jid: &Jid, pn_jid: Option<&Jid>) -> String {
 /// The device name shown in WhatsApp's Linked Devices list, with the
 /// hostname appended so multiple machines can be told apart (#210).
 fn device_name() -> String {
-    let host = crate::util::hostname();
-    if host.is_empty() {
+    device_name_for(cfg!(target_os = "android"), &crate::util::hostname())
+}
+
+/// On Android the hostname says nothing ("localhost"), so the phone shows
+/// "ZapFast (Android)".
+fn device_name_for(android: bool, host: &str) -> String {
+    if android {
+        "ZapFast (Android)".to_owned()
+    } else if host.is_empty() {
         "ZapFast".to_owned()
     } else {
         format!("ZapFast ({host})")
@@ -1041,6 +1048,9 @@ pub async fn run(
         pairing_phone: None,
         pair_code: None,
         qr: None,
+        qr_ttl: None,
+        code_ttl: None,
+        relink_pending: false,
         syncing: false,
         sync_deadline: None,
         group_info_requested: HashSet::new(),
@@ -1598,6 +1608,11 @@ struct Worker {
     pairing_phone: Option<String>,
     pair_code: Option<String>,
     qr: Option<String>,
+    /// How long WhatsApp said the QR and the pairing code now held stay valid.
+    qr_ttl: Option<Duration>,
+    code_ttl: Option<Duration>,
+    /// A `Relink` is queued and its new client has not started yet.
+    relink_pending: bool,
     syncing: bool,
     sync_deadline: Option<Instant>,
     /// Groups queued or already requested. Queries are rate-limited.
@@ -2623,6 +2638,29 @@ impl Worker {
         }
     }
 
+    /// Reports the QR's and the code's lifetimes, then the unlinked status. The
+    /// lifetimes go out even when the status is unchanged, so a code that came
+    /// back from the request first gets its lifetime when WhatsApp's event follows.
+    fn set_unlinked(&mut self) {
+        let secs =
+            |ttl: Option<Duration>| ttl.map(|ttl| u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX));
+        self.emit(Event::PairingLifetimes {
+            qr_secs: self.qr.as_ref().and(secs(self.qr_ttl)),
+            code_secs: self.pair_code.as_ref().and(secs(self.code_ttl)),
+        });
+        let status = self.unlinked();
+        self.set_status(status);
+    }
+
+    /// Queues a new client over the same device store, once: a second request
+    /// while one is pending would stop the fresh client.
+    fn relink(&mut self) {
+        if !self.relink_pending {
+            self.relink_pending = true;
+            let _ = self.commands.send(Command::Relink);
+        }
+    }
+
     /// Canonical id used for our account.
     fn me(&self) -> String {
         self.me_pn
@@ -3235,6 +3273,7 @@ impl Worker {
     }
 
     async fn start_bot(&mut self) {
+        self.relink_pending = false;
         let path = self.dirs.session_db();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -4207,35 +4246,45 @@ impl Worker {
             E::PairingQrCode(qr) => {
                 // The prefix lets the phone camera open WhatsApp at Linked devices.
                 self.qr = Some(format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code));
-                let status = self.unlinked();
-                self.set_status(status);
+                self.qr_ttl = Some(qr.timeout);
+                self.set_unlinked();
             }
             E::PairingCode(code) => {
                 self.pair_code = Some(code.code.clone());
-                let status = self.unlinked();
-                self.set_status(status);
+                self.code_ttl = Some(code.timeout);
+                self.set_unlinked();
+            }
+            E::PairingCodeRefresh(refresh) => {
+                // WhatsApp asks for the code to be replaced; the number stays
+                // so the app can ask again.
+                self.pair_code = None;
+                self.code_ttl = None;
+                self.emit(Event::PairCodeRefresh {
+                    by_hand: refresh.force_manual,
+                });
+                self.set_unlinked();
             }
             E::PairingCodeError(error) => {
                 self.pair_code = None;
+                self.code_ttl = None;
                 self.pairing_phone = None;
                 self.emit(Event::Error(format!(
                     "Could not link by phone number: {}",
                     error.error
                 )));
-                let status = self.unlinked();
-                self.set_status(status);
+                self.set_unlinked();
                 // A failed phone-number request can be the last thing that
                 // connection does: its QR refs may already be spent, which
                 // leaves nothing to show and no code to scan. A fresh client
                 // brings the QR screen back instead of an empty spinner.
                 if self.qr.is_none() {
-                    let _ = self.commands.send(Command::Relink);
+                    self.relink();
                 }
             }
             E::PairingQrCodesExhausted(exhausted) => {
                 self.qr = None;
-                let status = self.unlinked();
-                self.set_status(status);
+                self.qr_ttl = None;
+                self.set_unlinked();
                 // WhatsApp answers six QR refs and then ends the connection.
                 // A QR-only link is shut down for good at that point, and a
                 // shut-down client refuses to connect again, so reconnecting
@@ -4243,12 +4292,14 @@ impl Worker {
                 // WhatsApp…" forever. Only a new client over the same device
                 // store asks for a fresh set of refs.
                 if exhausted.disconnected {
-                    let _ = self.commands.send(Command::Relink);
+                    self.relink();
                 }
             }
             E::PairSuccess(pair) => {
                 self.qr = None;
                 self.pair_code = None;
+                self.qr_ttl = None;
+                self.code_ttl = None;
                 self.pairing_phone = None;
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
                 self.set_status(LinkStatus::Connecting);
@@ -4355,6 +4406,21 @@ impl Worker {
                     self.set_status(LinkStatus::Disconnected {
                         reason: disconnected.reason.to_string(),
                     });
+                } else if matches!(self.status, LinkStatus::Unlinked { .. })
+                    && (self.qr.is_some() || self.pair_code.is_some())
+                    && !self.relink_pending
+                {
+                    // Before linking, a dropped connection leaves a QR and a
+                    // code nobody can use any more (TR-026). A new client over
+                    // the same device store brings a fresh pairing session.
+                    log::info!("link: pre-link connection lost, starting a new pairing session");
+                    self.qr = None;
+                    self.pair_code = None;
+                    self.pairing_phone = None;
+                    self.qr_ttl = None;
+                    self.code_ttl = None;
+                    self.set_unlinked();
+                    self.relink();
                 }
             }
             E::LoggedOut(_) => self.on_logged_out().await,
@@ -4867,6 +4933,8 @@ impl Worker {
         self.me_about = None;
         self.qr = None;
         self.pair_code = None;
+        self.qr_ttl = None;
+        self.code_ttl = None;
         self.pairing_phone = None;
         self.set_syncing(false);
         let session = self.dirs.session_db();
@@ -9103,8 +9171,8 @@ impl Worker {
                 };
                 self.pairing_phone = Some(phone.clone());
                 self.pair_code = None;
-                let status = self.unlinked();
-                self.set_status(status);
+                self.code_ttl = None;
+                self.set_unlinked();
                 let commands = self.commands.clone();
                 tokio::spawn(async move {
                     let result = client
@@ -9119,17 +9187,19 @@ impl Worker {
             }
             Command::PairCode { result } => match result {
                 Ok(code) => {
+                    if self.pair_code.as_deref() != Some(code.as_str()) {
+                        // WhatsApp's own event has not given this code its lifetime yet.
+                        self.code_ttl = None;
+                    }
                     self.pair_code = Some(code);
-                    let status = self.unlinked();
-                    self.set_status(status);
+                    self.set_unlinked();
                 }
                 Err(error) => {
                     self.pairing_phone = None;
                     self.emit(Event::Error(format!(
                         "Could not link by phone number: {error}"
                     )));
-                    let status = self.unlinked();
-                    self.set_status(status);
+                    self.set_unlinked();
                 }
             },
             Command::Unlink => {
@@ -20739,6 +20809,9 @@ mod receipt_tests {
             pairing_phone: None,
             pair_code: None,
             qr: None,
+            qr_ttl: None,
+            code_ttl: None,
+            relink_pending: false,
             syncing: false,
             sync_deadline: None,
             group_info_requested: HashSet::new(),
@@ -23851,6 +23924,206 @@ mod receipt_tests {
             matches!(commands.try_recv(), Ok(Command::Relink)),
             "a shut-down client needs a new one, not a reconnect"
         );
+    }
+
+    fn disconnected() -> wa_events::Event {
+        wa_events::Event::Disconnected(
+            wa_events::Disconnected::builder()
+                .reason(whatsapp_rust::wacore::net::DisconnectReason::StreamEnded)
+                .build(),
+        )
+    }
+
+    fn pairing_events(events: &std::sync::mpsc::Receiver<Event>) -> Vec<Event> {
+        events
+            .try_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Link(_) | Event::PairingLifetimes { .. } | Event::PairCodeRefresh { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// TR-026: before linking, a dropped connection leaves a QR and a code
+    /// nobody can use; the worker clears them and asks for a new client once.
+    #[tokio::test]
+    async fn a_lost_connection_before_linking_starts_a_new_session() {
+        let (mut worker, _events, mut commands, _wa) = worker();
+        worker.qr = Some("qr".into());
+        worker.pair_code = Some("FWAP1234".into());
+        worker.pairing_phone = Some("15550001111".into());
+        worker.status = worker.unlinked();
+        worker.handle_wa_event(Arc::new(disconnected())).await;
+        assert_eq!(worker.qr, None);
+        assert_eq!(worker.pair_code, None);
+        assert_eq!(worker.pairing_phone, None);
+        assert!(matches!(commands.try_recv(), Ok(Command::Relink)));
+        worker.handle_wa_event(Arc::new(disconnected())).await;
+        assert!(commands.try_recv().is_err(), "one new client, not two");
+    }
+
+    #[tokio::test]
+    async fn spent_qr_codes_then_a_disconnect_relink_once() {
+        let (mut worker, _events, mut commands, _wa) = worker();
+        worker.qr = Some("qr".into());
+        worker.status = worker.unlinked();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::PairingQrCodesExhausted(
+                wa_events::PairingQrCodesExhausted::builder()
+                    .disconnected(true)
+                    .build(),
+            )))
+            .await;
+        worker.handle_wa_event(Arc::new(disconnected())).await;
+        assert!(matches!(commands.try_recv(), Ok(Command::Relink)));
+        assert!(
+            commands.try_recv().is_err(),
+            "the spent refs already asked for one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_code_request_then_a_disconnect_relink_once() {
+        let (mut worker, _events, mut commands, _wa) = worker();
+        worker.pairing_phone = Some("15550001111".into());
+        worker.status = worker.unlinked();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::PairingCodeError(
+                wa_events::PairingCodeError::builder()
+                    .error("Synthetic refusal".into())
+                    .build(),
+            )))
+            .await;
+        worker.handle_wa_event(Arc::new(disconnected())).await;
+        assert!(matches!(commands.try_recv(), Ok(Command::Relink)));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_with_nothing_shown_does_not_relink() {
+        let (mut worker, _events, mut commands, _wa) = worker();
+        worker.status = worker.unlinked();
+        worker.handle_wa_event(Arc::new(disconnected())).await;
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_after_linking_still_reports_disconnected() {
+        let (mut worker, _events, mut commands, _wa) = worker();
+        worker.status = LinkStatus::Connected;
+        worker.handle_wa_event(Arc::new(disconnected())).await;
+        assert!(matches!(worker.status, LinkStatus::Disconnected { .. }));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_qr_carries_its_lifetime() {
+        let (mut worker, events, _commands, _wa) = worker();
+        let qr = wa_events::PairingQrCode::builder()
+            .code("ref".into())
+            .timeout(Duration::from_secs(60))
+            .build();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::PairingQrCode(qr)))
+            .await;
+        let seen = pairing_events(&events);
+        assert!(matches!(
+            seen.as_slice(),
+            [
+                Event::PairingLifetimes {
+                    qr_secs: Some(60),
+                    code_secs: None
+                },
+                Event::Link(LinkStatus::Unlinked { qr: Some(_), .. })
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_pair_code_carries_its_lifetime() {
+        let (mut worker, events, _commands, _wa) = worker();
+        let code = wa_events::PairingCode::builder()
+            .code("FWAP1234".into())
+            .timeout(Duration::from_secs(180))
+            .build();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::PairingCode(code)))
+            .await;
+        let seen = pairing_events(&events);
+        assert!(matches!(
+            seen.as_slice(),
+            [
+                Event::PairingLifetimes {
+                    qr_secs: None,
+                    code_secs: Some(180)
+                },
+                Event::Link(LinkStatus::Unlinked {
+                    pair_code: Some(_),
+                    ..
+                })
+            ]
+        ));
+    }
+
+    /// The request's own result can arrive before WhatsApp's event: the code
+    /// shows at once, and its lifetime follows when the event does.
+    #[tokio::test]
+    async fn a_code_from_the_request_gets_its_lifetime_when_the_event_follows() {
+        let (mut worker, events, _commands, _wa) = worker();
+        worker
+            .handle_command(Command::PairCode {
+                result: Ok("FWAP1234".into()),
+            })
+            .await;
+        let code = wa_events::PairingCode::builder()
+            .code("FWAP1234".into())
+            .timeout(Duration::from_secs(180))
+            .build();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::PairingCode(code)))
+            .await;
+        let seen = pairing_events(&events);
+        assert!(matches!(
+            seen.last(),
+            Some(Event::PairingLifetimes {
+                code_secs: Some(180),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_code_refresh_clears_the_code_and_says_so() {
+        for by_hand in [false, true] {
+            let (mut worker, events, _commands, _wa) = worker();
+            worker.pair_code = Some("FWAP1234".into());
+            worker.pairing_phone = Some("15550001111".into());
+            worker
+                .handle_wa_event(Arc::new(wa_events::Event::PairingCodeRefresh(
+                    wa_events::PairingCodeRefresh::builder()
+                        .force_manual(by_hand)
+                        .build(),
+                )))
+                .await;
+            assert_eq!(worker.pair_code, None);
+            assert_eq!(worker.pairing_phone.as_deref(), Some("15550001111"));
+            let seen = pairing_events(&events);
+            assert!(
+                matches!(seen.first(), Some(Event::PairCodeRefresh { by_hand: b }) if *b == by_hand)
+            );
+        }
+    }
+
+    #[test]
+    fn the_android_device_name_names_android() {
+        assert_eq!(
+            super::device_name_for(true, "localhost"),
+            "ZapFast (Android)"
+        );
+        assert_eq!(super::device_name_for(false, "desk"), "ZapFast (desk)");
+        assert_eq!(super::device_name_for(false, ""), "ZapFast");
     }
 
     /// A live phone-number flow keeps the connection it shares with the QR
