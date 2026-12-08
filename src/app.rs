@@ -3769,6 +3769,8 @@ impl App {
                 self.apply_backend_event(Event::Chats(chats), live);
             }
             Event::Link(status) => self.handle_link(status, live),
+            // The Android app's countdowns and code renewal; the desktop has neither.
+            Event::PairingLifetimes { .. } | Event::PairCodeRefresh { .. } => {}
             Event::Me {
                 id,
                 lid,

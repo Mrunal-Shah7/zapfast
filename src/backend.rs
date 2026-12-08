@@ -1280,6 +1280,17 @@ pub enum Event {
         error: Option<String>,
     },
     Link(LinkStatus),
+    /// How long the QR and the pairing code now held stay valid, in seconds;
+    /// sent right before the unlinked status they belong to.
+    PairingLifetimes {
+        qr_secs: Option<u32>,
+        code_secs: Option<u32>,
+    },
+    /// WhatsApp asked for the pairing code to be replaced; `by_hand` when it
+    /// must be asked for again explicitly rather than renewed automatically.
+    PairCodeRefresh {
+        by_hand: bool,
+    },
     /// Linked account identity.
     Me {
         id: String,
