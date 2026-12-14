@@ -5159,8 +5159,12 @@ pub(crate) mod tests {
             .set_chat_labels(lid, std::slice::from_ref(&label.id))
             .unwrap();
         archive.set_draft(lid, "unsent", 100).unwrap();
-        archive.queue_outgoing(phone, "queued-first", None, 90).unwrap();
-        archive.queue_outgoing(lid, "queued-on-lid", None, 100).unwrap();
+        archive
+            .queue_outgoing(phone, "queued-first", None, 90)
+            .unwrap();
+        archive
+            .queue_outgoing(lid, "queued-on-lid", None, 100)
+            .unwrap();
 
         assert!(archive.put_lid("9", "1").unwrap());
 

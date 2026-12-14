@@ -475,15 +475,13 @@ mod tests {
             })
             .await;
         let events: Vec<_> = events.try_iter().collect();
-        assert!(
-            matches!(events.as_slice(), [
+        assert!(matches!(events.as_slice(), [
                 Event::MessageUpdated(message),
                 Event::Error(error),
                 Event::EditFailed { id, blocked: true, .. },
             ]
             if message.id == original.id && message.content == original.content
-                && error == "Unblock this contact to send messages." && *id == original.id)
-        );
+                && error == "Unblock this contact to send messages." && *id == original.id));
     }
 
     #[tokio::test]

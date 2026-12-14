@@ -10004,9 +10004,12 @@ impl Worker {
             self.compose_text(text, context, &mentions, preview);
         let expiration = self.apply_ephemeral(&chat, &mut message);
         let mentions = self.mentions_of(&mentions);
-        let id = self.client.as_ref().map_or_else(outbox::queued_message_id, |client| {
-            client.generate_message_id().into_string()
-        });
+        let id = self
+            .client
+            .as_ref()
+            .map_or_else(outbox::queued_message_id, |client| {
+                client.generate_message_id().into_string()
+            });
         let row = Message {
             id: id.clone(),
             chat: chat.clone(),
@@ -10932,6 +10935,15 @@ impl Worker {
         });
         self.download_tasks
             .insert(key, (handle.abort_handle(), published));
+    }
+
+    /// Registers a download as running, for tests that send its result
+    /// themselves instead of running a task.
+    #[cfg(test)]
+    pub(super) fn expect_download(&mut self, chat: String, id: String, card: Option<usize>) {
+        let handle = tokio::spawn(async {}).abort_handle();
+        self.download_tasks
+            .insert((chat, id, card), (handle, PathBuf::new()));
     }
 
     /// Stops a running download. Its staging file goes with the task; a file
@@ -17628,7 +17640,14 @@ mod tests {
                 preview: None,
             })
             .await;
-        assert!(matches!(events.try_recv().unwrap(), Event::Error(_)));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::SendRefused {
+                unsent: Unsent::Text(_),
+                reason: Refusal::ReadOnly,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -21049,11 +21068,11 @@ mod receipt_tests {
             older_ids_match: false,
             interactive_sending: HashMap::new(),
             awaiting_ack: HashMap::new(),
-        outbox_sending: None,
-        #[cfg(test)]
-        link_up_for_tests: None,
-        #[cfg(test)]
-        dispatched_queued: Vec::new(),
+            outbox_sending: None,
+            #[cfg(test)]
+            link_up_for_tests: None,
+            #[cfg(test)]
+            dispatched_queued: Vec::new(),
             send_turns: HashMap::new(),
             receipts_watch: None,
             receipts_pruned: Instant::now(),
@@ -25301,6 +25320,10 @@ mod receipt_tests {
                 chat: Some(group.into()),
             };
             for (command, unsent) in reply_sends(Some(target.clone())) {
+                if reason == Refusal::Offline && matches!(command, Command::SendText { .. }) {
+                    // Text waits in the outbox instead.
+                    continue;
+                }
                 worker.handle_command(command).await;
                 let refused: Vec<_> = events
                     .try_iter()
@@ -25614,6 +25637,10 @@ mod receipt_tests {
             (None, Refusal::Offline),
         ] {
             for (command, unsent) in reply_sends(quoting.map(crate::model::ReplyTarget::from)) {
+                if reason == Refusal::Offline && matches!(command, Command::SendText { .. }) {
+                    // Text waits in the outbox instead.
+                    continue;
+                }
                 let label = format!("{command:?}");
                 worker.handle_command(command).await;
                 let refused: Vec<_> = events
@@ -25709,7 +25736,11 @@ mod receipt_tests {
             .await;
         let waiting = worker.archive.outbox().unwrap();
         assert_eq!(waiting.len(), 1);
-        let row = worker.archive.message(PEER, &waiting[0].id).unwrap().unwrap();
+        let row = worker
+            .archive
+            .message(PEER, &waiting[0].id)
+            .unwrap()
+            .unwrap();
         assert_eq!(row.status, Delivery::Pending);
         assert!(
             !events

@@ -42,9 +42,9 @@ impl Worker {
 
     /// Stores a composed text as pending and puts it at the back of the queue.
     pub(super) fn queue_text(&mut self, chat: &ChatId, id: &str, expiration: Option<u32>) {
-        if let Err(error) =
-            self.archive
-                .queue_outgoing(chat, id, expiration, crate::util::now())
+        if let Err(error) = self
+            .archive
+            .queue_outgoing(chat, id, expiration, crate::util::now())
         {
             log::warn!("could not queue a message: {error}");
             let _ = self
@@ -216,7 +216,10 @@ mod tests {
         let id = queued_message_id();
         assert_eq!(id.len(), 36);
         assert!(id.starts_with("3EB0"));
-        assert!(id.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()));
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        );
         assert_ne!(id, queued_message_id());
     }
 
@@ -315,17 +318,14 @@ mod tests {
         let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
         worker.archive.ensure_chat(PEER, "Fixture").unwrap();
         worker.archive.ensure_chat(OTHER, "Other").unwrap();
-        worker.handle_command(text(PEER, "to a blocked contact")).await;
+        worker
+            .handle_command(text(PEER, "to a blocked contact"))
+            .await;
         worker.handle_command(text(OTHER, "still fine")).await;
         let blocked_id = queued(&worker)[0].1.clone();
         worker.link_up_for_tests = Some(true);
         ready(&mut worker);
-        worker
-            .blocklist
-            .ids
-            .as_mut()
-            .unwrap()
-            .insert(PEER.into());
+        worker.blocklist.ids.as_mut().unwrap().insert(PEER.into());
         worker.drain_outbox();
 
         let failed = worker.archive.message(PEER, &blocked_id).unwrap().unwrap();
