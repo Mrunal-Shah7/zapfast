@@ -1289,6 +1289,7 @@ mod tests {
                 .count()
         };
         for (id, expected) in [("1", 0), ("2", 1)] {
+            worker.expect_download(chat.clone(), id.into(), None);
             worker
                 .handle_command(Command::Downloaded {
                     card: None,
@@ -1383,6 +1384,7 @@ mod tests {
             sent_sticker_without_file(&worker, &chat, id, index as i64);
         }
         worker.sticker_downloads = [(chat.clone(), "s3".to_owned())].into();
+        worker.expect_download(chat.clone(), "s3".into(), None);
         worker
             .handle_command(Command::Downloaded {
                 card: None,
@@ -1413,6 +1415,7 @@ mod tests {
             sent_sticker_without_file(&worker, &chat, id, at);
         }
         worker.sticker_downloads = [(chat.clone(), "s1".to_owned())].into();
+        worker.expect_download(chat.clone(), "s1".into(), None);
         worker
             .handle_command(Command::Downloaded {
                 card: None,
@@ -1442,6 +1445,7 @@ mod tests {
             sent_sticker_without_file(&worker, &chat, id, at);
         }
         worker.sticker_downloads = [(chat.clone(), "s1".to_owned())].into();
+        worker.expect_download(chat.clone(), "s1".into(), None);
         worker
             .handle_command(Command::Downloaded {
                 card: None,
@@ -1542,6 +1546,7 @@ mod tests {
                 message: "s1".into(),
             })
             .await;
+        worker.expect_download(chat.clone(), "s1".into(), None);
         worker
             .handle_command(Command::Downloaded {
                 card: None,
@@ -1579,6 +1584,7 @@ mod tests {
                 message: "s1".into(),
             })
             .await;
+        worker.expect_download(chat.clone(), "s1".into(), None);
         worker
             .handle_command(Command::Downloaded {
                 card: None,
@@ -1596,6 +1602,7 @@ mod tests {
         listed(&events);
         let file = root.path().join("s1.webp");
         std::fs::write(&file, b"webp").unwrap();
+        worker.expect_download(chat.clone(), "s1".into(), None);
         worker
             .handle_command(Command::Downloaded {
                 card: None,

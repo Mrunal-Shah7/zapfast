@@ -27,7 +27,7 @@ use crate::theme::{self, Palette};
 /// the viewer alike: an expired file has a name of its own.
 fn download_notice(error: String) -> String {
     if error.contains("403") || error.contains("404") {
-        "No longer available on WhatsApp's servers".to_owned()
+        crate::model::MEDIA_UNAVAILABLE.to_owned()
     } else {
         error
     }
@@ -3824,6 +3824,7 @@ impl App {
                 self.labels = labels;
                 self.prune_labels();
             }
+            Event::Outbox(_) | Event::EditFailed { .. } => {}
             Event::Drafts(drafts) => {
                 // Unsent text stored by an earlier session. Text typed in
                 // this session wins over the stored copy.
@@ -5821,6 +5822,9 @@ impl App {
                 self.locale,
                 "Not sent: view-once mode is available for one photo at a time.",
             ),
+            Refusal::ReadOnly => {
+                crate::i18n::gettext(self.locale, "This conversation is read-only in ZapFast")
+            }
         };
         self.toast_error(message.into_owned());
     }
@@ -17093,6 +17097,7 @@ mod tests {
                 video: false,
                 path: Some(PathBuf::from(format!("/fixture/{index}.png"))),
                 thumbnail: None,
+                ..Default::default()
             })
             .collect();
         app.viewer_media_chat = Some(chat);
@@ -17605,6 +17610,7 @@ mod tests {
             video: false,
             path: Some(PathBuf::from(format!("/fixture/{id}.png"))),
             thumbnail: None,
+            ..Default::default()
         };
         app.viewer_media = vec![item("m0"), item("m1")];
         app.viewer_media_chat = Some(chat.into());

@@ -57,6 +57,7 @@ mod link_preview;
 mod link_preview_setting;
 mod link_watch;
 mod new_group;
+mod outbox;
 mod poll_history;
 mod polls;
 mod prefetch;
@@ -237,6 +238,9 @@ struct LimitedWriter<W> {
     limit: u64,
     /// Reports how much of the declared length has arrived.
     progress: Option<(Progress, u64)>,
+    /// Set when a write failed for lack of room, which the download's own
+    /// error no longer tells once it is text.
+    full: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<W> LimitedWriter<W> {
@@ -245,7 +249,34 @@ impl<W> LimitedWriter<W> {
             inner,
             limit,
             progress,
+            full: Arc::default(),
         }
+    }
+}
+
+/// Whether an i/o failure is the device running out of room.
+fn storage_full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull
+}
+
+/// An i/o failure as text, the device running out of room by its fixed name.
+fn io_failure(error: io::Error) -> String {
+    if storage_full(&error) {
+        crate::model::STORAGE_FULL.to_owned()
+    } else {
+        error.to_string()
+    }
+}
+
+/// A failed transfer's text: a full device by its fixed name, the size limit
+/// by its own, anything else as the download said it.
+fn download_failure(full: bool, error: String) -> String {
+    if full {
+        crate::model::STORAGE_FULL.to_owned()
+    } else if error.contains(ATTACHMENT_LIMIT_ERROR) {
+        ATTACHMENT_LIMIT_ERROR.to_owned()
+    } else {
+        error
     }
 }
 
@@ -256,7 +287,11 @@ impl<W: Write + Seek> Write for LimitedWriter<W> {
         if bytes.len() as u64 > remaining {
             return Err(io::Error::other(ATTACHMENT_LIMIT_ERROR));
         }
-        let written = self.inner.write(bytes)?;
+        let written = self.inner.write(bytes).inspect_err(|error| {
+            if storage_full(error) {
+                self.full.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })?;
         if let Some((progress, total)) = &mut self.progress {
             progress.report(position + written as u64, *total);
         }
@@ -321,12 +356,10 @@ async fn fetch_attachment(
     debug_assert_eq!(path.parent(), Some(dir));
     let (target, temporary, file) = stage_attachment(path, cache).await?;
     let _staged = Staged(temporary.clone());
+    let writer = LimitedWriter::new(file, limit, progress.zip(downloadable.file_length()));
+    let full = writer.full.clone();
     let result = client
-        .download_to_writer(
-            downloadable,
-            LimitedWriter::new(file, limit, progress.zip(downloadable.file_length())),
-            Default::default(),
-        )
+        .download_to_writer(downloadable, writer, Default::default())
         .await;
     match result {
         Ok(writer) => {
@@ -336,14 +369,10 @@ async fn fetch_attachment(
             // published.
             publish_download(&temporary, &target, keep_others && target == path, cache).await
         }
-        Err(error) => {
-            let error = error.to_string();
-            if error.contains(ATTACHMENT_LIMIT_ERROR) {
-                Err(ATTACHMENT_LIMIT_ERROR.to_owned())
-            } else {
-                Err(error)
-            }
-        }
+        Err(error) => Err(download_failure(
+            full.load(std::sync::atomic::Ordering::Relaxed),
+            error.to_string(),
+        )),
     }
 }
 
@@ -356,9 +385,7 @@ async fn stage_attachment(
     for target in std::iter::once(path).chain(cache.filter(|cache| *cache != path)) {
         let staged = async {
             let dir = target.parent().ok_or("attachment has no parent folder")?;
-            tokio::fs::create_dir_all(dir)
-                .await
-                .map_err(|error| error.to_string())?;
+            tokio::fs::create_dir_all(dir).await.map_err(io_failure)?;
             temporary_attachment_file(target)
         }
         .await;
@@ -378,9 +405,7 @@ async fn publish_download(
     cache: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let published = if keep_others {
-        publish_beside(temporary, path)
-            .await
-            .map_err(|error| error.to_string())
+        publish_beside(temporary, path).await.map_err(io_failure)
     } else {
         publish_attachment(temporary, path)
             .await
@@ -397,7 +422,7 @@ async fn publish_download(
             drop(file);
             tokio::fs::copy(temporary, &staging)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(io_failure)?;
             publish_attachment(&staging, cache).await?;
             Ok(cache.to_owned())
         }
@@ -410,13 +435,27 @@ async fn publish_attachment(temporary: &Path, path: &Path) -> Result<(), String>
     // cache file has no archive reference, and active downloads are deduplicated.
     #[cfg(windows)]
     if path.exists() {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(|error| error.to_string())?;
+        tokio::fs::remove_file(path).await.map_err(io_failure)?;
     }
-    tokio::fs::rename(temporary, path)
-        .await
-        .map_err(|error| error.to_string())
+    tokio::fs::rename(temporary, path).await.map_err(io_failure)
+}
+
+/// Whether a failed download may ask the phone to upload the file again: only
+/// when the reader asked for it (on the desktop, any download not for the
+/// sticker picker), since every request counts toward the server's limit.
+fn should_reupload(manual: bool, for_picker: bool) -> bool {
+    (manual || cfg!(feature = "desktop")) && !for_picker
+}
+
+/// What a failed download does next: an expired file with no re-upload to
+/// ask for is unavailable; any other failure stays as it is; `Ok` asks the
+/// phone to upload it again.
+fn expired_outcome(text: String, expired: bool, reupload: bool) -> Result<(), String> {
+    match (expired, reupload) {
+        (true, false) => Err(crate::model::MEDIA_UNAVAILABLE.to_owned()),
+        (false, _) => Err(text),
+        (true, true) => Ok(()),
+    }
 }
 
 /// Publishes a complete attachment at `path`, or at the first free
@@ -1107,6 +1146,7 @@ pub async fn run(
         stars_recovered,
         stars_recovering: false,
         downloads: HashSet::new(),
+        download_tasks: HashMap::new(),
         read_sync: ReadSync::default(),
         favorite_chats: Default::default(),
         poll_decrypting: 0,
@@ -1119,6 +1159,11 @@ pub async fn run(
         older_ids_match: false,
         interactive_sending: HashMap::new(),
         awaiting_ack: HashMap::new(),
+        outbox_sending: None,
+        #[cfg(test)]
+        link_up_for_tests: None,
+        #[cfg(test)]
+        dispatched_queued: Vec::new(),
         send_turns: HashMap::new(),
         receipts_watch: None,
         receipts_pruned: Instant::now(),
@@ -1565,6 +1610,13 @@ struct Worker {
     /// whose first ack's server time replaces their local stamp, and direct
     /// disappearing-timer changes, which are written only once accepted.
     awaiting_ack: HashMap<String, AwaitingAck>,
+    /// The queued message in flight; the next waits for its `Command::Sent`.
+    outbox_sending: Option<(ChatId, String)>,
+    /// Tests: whether the link counts as up, and what the drain sent.
+    #[cfg(test)]
+    link_up_for_tests: Option<bool>,
+    #[cfg(test)]
+    dispatched_queued: Vec<(ChatId, String)>,
     /// Per chat, resolved when the attachment queued last has gone out.
     send_turns: HashMap<ChatId, oneshot::Receiver<()>>,
     /// The group message whose "Message info" is open.
@@ -1749,6 +1801,8 @@ struct Worker {
     stars_recovering: bool,
     /// Active attachment downloads by chat, message id, and carousel card.
     downloads: HashSet<(ChatId, String, Option<usize>)>,
+    /// The running download tasks, with where each one publishes its file.
+    download_tasks: HashMap<(ChatId, String, Option<usize>), (tokio::task::AbortHandle, PathBuf)>,
     /// Serial forward in flight. The next send waits for the running one.
     forward_queue: Option<ForwardQueue<ForwardJob>>,
     call: Option<calls::CallRuntime>,
@@ -2063,6 +2117,8 @@ impl Worker {
                     | Event::BlocklistMapped { .. }
                     | Event::Chats(_)
                     | Event::Drafts(_)
+                    | Event::Outbox(_)
+                    | Event::EditFailed { .. }
                     | Event::ChatHits { .. }
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
@@ -2398,6 +2454,7 @@ impl Worker {
                 });
                 self.emit_labels();
                 self.emit(Event::Drafts(self.archive.drafts().unwrap_or_default()));
+                self.emit_outbox();
             }
             Err(error) => log::warn!("could not list chats: {error}"),
         }
@@ -2550,6 +2607,9 @@ impl Worker {
             // nothing new to tell the window.
             let mut blocks_changed = false;
             if !status.is_connected() {
+                // The message in flight settles through its own Sent; the
+                // rest wait for the next connection.
+                self.outbox_sending = None;
                 blocks_changed = self.blocklist.loading || self.blocklist.pending;
                 self.blocklist.invalidate();
                 if matches!(status, LinkStatus::LoggedOut) {
@@ -3581,6 +3641,7 @@ impl Worker {
         self.load_state();
         self.publish_blocklist(None);
         self.emit(Event::Syncing(self.syncing));
+        self.drain_outbox();
         // A call that was withheld while the locks were unknown is re-sent now that they are: the
         // chat it belongs to can finally be judged private or not, so it rings against the right
         // lock state instead of being dropped for the whole recovery.
@@ -4312,6 +4373,7 @@ impl Worker {
                 self.remember_identity(pn, lid, name);
                 self.set_status(LinkStatus::Connected);
                 self.fetch_blocklist();
+                self.drain_outbox();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
                 self.older_warned.clear();
@@ -4948,6 +5010,8 @@ impl Worker {
         self.emit(Event::Chats(Vec::new()));
         self.emit_labels();
         self.emit(Event::Drafts(Vec::new()));
+        self.emit(Event::Outbox(Vec::new()));
+        self.outbox_sending = None;
         self.privacy_ready = false;
         self.privacy_confirmed = false;
         self.privacy_snapshot = false;
@@ -7491,11 +7555,25 @@ impl Worker {
             Command::Forward { .. } => self.forward_writable(chat),
             _ => self.destination_writable(chat),
         };
+        // Text written before the private chats are known waits in the
+        // outbox; the drain judges its chat once they are.
+        let queued_text = matches!(&command, Command::SendText { .. }) && !self.privacy_ready;
         if let Some(chat) = destination
+            && !queued_text
             && !writable(chat)
         {
             if self.blocklist.contains(&self.canonical_str(chat)) {
                 self.refuse_blocked(command);
+                return;
+            }
+            if let Command::SendText {
+                chat,
+                text,
+                quoting,
+                ..
+            } = command
+            {
+                self.refuse(chat, quoting, Unsent::Text(text), Refusal::ReadOnly);
                 return;
             }
             let error = "This conversation is read-only in ZapFast".to_owned();
@@ -9297,6 +9375,7 @@ impl Worker {
                 self.emit_message(&chat, &id);
                 self.emit_chat(&chat);
                 self.advance_serial_forward(&id);
+                self.advance_outbox(&id);
                 if let Some(error) = error {
                     self.emit(Event::Error(format!("Message not sent: {error}")));
                 }
@@ -9306,7 +9385,25 @@ impl Worker {
                 chat,
                 id,
                 result,
-            } => self.downloaded(chat, id, card, result),
+            } => {
+                if self
+                    .download_tasks
+                    .remove(&(chat.clone(), id.clone(), card))
+                    .is_none()
+                {
+                    // Cancelled while this result waited in the queue.
+                    if let Ok(path) = &result {
+                        self.drop_unrecorded(path);
+                    }
+                    return;
+                }
+                self.downloaded(chat, id, card, result);
+            }
+            Command::CancelDownload {
+                chat,
+                message,
+                card,
+            } => self.cancel_download(chat, message, card),
             Command::DownloadMotion { chat, message } => self.download_motion(chat, message),
             Command::MotionDownloaded { chat, id, result } => {
                 let result = result.and_then(|path| {
@@ -9889,9 +9986,15 @@ impl Worker {
                 return;
             }
         };
-        let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&chat)) else {
+        let Some(jid) = Self::jid_of(&chat) else {
             self.refuse(chat, quoting, Unsent::Text(text), Refusal::Offline);
             return;
+        };
+        // Sent now only when nothing waits ahead of it; otherwise queued.
+        let client = if self.must_queue() {
+            None
+        } else {
+            self.connected_client()
         };
         let mut mentions = mentions;
         if self.wants_mention_all(&chat, &text) {
@@ -9901,7 +10004,12 @@ impl Worker {
             self.compose_text(text, context, &mentions, preview);
         let expiration = self.apply_ephemeral(&chat, &mut message);
         let mentions = self.mentions_of(&mentions);
-        let id = client.generate_message_id().into_string();
+        let id = self
+            .client
+            .as_ref()
+            .map_or_else(outbox::queued_message_id, |client| {
+                client.generate_message_id().into_string()
+            });
         let row = Message {
             id: id.clone(),
             chat: chat.clone(),
@@ -9922,6 +10030,10 @@ impl Worker {
             thumbnail,
         };
         self.store_message(row, Some(message.encode_to_vec()), None);
+        let Some(client) = client else {
+            self.queue_text(&chat, &id, expiration);
+            return;
+        };
         tokio::spawn(send_outgoing(
             client,
             self.commands.clone(),
@@ -10647,7 +10759,10 @@ impl Worker {
         // A sticker only the picker wanted is not worth a re-upload request:
         // the picker fetches in the background, and each request counts
         // toward the server's rate limit (#405). A click on its bubble asks.
-        let reupload = !self.sticker_downloads.contains(&(chat.clone(), id.clone()));
+        let reupload = should_reupload(
+            manual,
+            self.sticker_downloads.contains(&(chat.clone(), id.clone())),
+        );
         let jid = Self::jid_of(&chat);
         let row = self.archive.message(&chat, &id).ok().flatten();
         let is_from_me = row.as_ref().is_some_and(|row| row.from_me);
@@ -10703,7 +10818,6 @@ impl Worker {
         // In the reader's own folder a document keeps the name it was sent
         // with (#363); the cache keeps names unique by message.
         let own_folder = dir != self.dirs.media_cache_dir();
-        let commands = self.commands.clone();
         // A card's picture is small and has no ring of its own.
         let progress = card.is_none().then(|| {
             let (chat, message) = (chat.clone(), id.clone());
@@ -10717,17 +10831,19 @@ impl Worker {
                 },
             )
         });
-        tokio::spawn(async move {
-            let cache_id = card.map_or_else(|| id.clone(), |index| format!("{id}-card-{index}"));
-            let cache_path = media_path(&cache, &chat, &cache_id, &mime, file_name.as_deref());
-            let named = file_name
-                .as_deref()
-                .filter(|_| own_folder)
-                .and_then(|name| named_media_path(&dir, &mime, name));
-            let keep_others = named.is_some();
-            let path = named
-                .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
-            let result = with_attachment_deadline(deadline, async {
+        let cache_id = card.map_or_else(|| id.clone(), |index| format!("{id}-card-{index}"));
+        let cache_path = media_path(&cache, &chat, &cache_id, &mime, file_name.as_deref());
+        let named = file_name
+            .as_deref()
+            .filter(|_| own_folder)
+            .and_then(|name| named_media_path(&dir, &mime, name));
+        let keep_others = named.is_some();
+        let path = named
+            .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
+        let key = (chat, id.clone(), card);
+        let published = path.clone();
+        let task = async move {
+            with_attachment_deadline(deadline, async {
                 match fetch_attachment(
                     &client,
                     &*downloadable,
@@ -10744,7 +10860,8 @@ impl Worker {
                     Err(error) => {
                         let text = error.to_string();
                         let expired = ["403", "404", "410"].iter().any(|code| text.contains(code));
-                        match (&jid, expired && reupload && !media_key.is_empty()) {
+                        expired_outcome(text.clone(), expired, reupload)?;
+                        match (&jid, !media_key.is_empty()) {
                             (Some(jid), true) => {
                                 // Ask the phone to re-upload expired media, then retry once.
                                 let target = whatsapp_rust::MessageId::new(&id).and_then(|id| {
@@ -10780,12 +10897,10 @@ impl Worker {
                                             None => Err(text),
                                         }
                                     }
-                                    Ok(_) => {
-                                        Err("No longer available on WhatsApp's servers".to_owned())
-                                    }
+                                    Ok(_) => Err(crate::model::MEDIA_UNAVAILABLE.to_owned()),
                                     Err(_error) => {
                                         log::info!("media re-upload was not granted");
-                                        Err("No longer available on WhatsApp's servers".to_owned())
+                                        Err(crate::model::MEDIA_UNAVAILABLE.to_owned())
                                     }
                                 }
                             }
@@ -10794,7 +10909,23 @@ impl Worker {
                     }
                 }
             })
-            .await;
+            .await
+        };
+        self.spawn_download(key, published, task);
+    }
+
+    /// Runs one download, keeping what is needed to cancel it: its task and
+    /// where it publishes its file. Its result comes back as `Downloaded`.
+    fn spawn_download(
+        &mut self,
+        key: (ChatId, String, Option<usize>),
+        published: PathBuf,
+        task: impl std::future::Future<Output = Result<PathBuf, String>> + Send + 'static,
+    ) {
+        let commands = self.commands.clone();
+        let (chat, id, card) = key.clone();
+        let handle = tokio::spawn(async move {
+            let result = task.await;
             let _ = commands.send(Command::Downloaded {
                 card,
                 chat,
@@ -10802,6 +10933,43 @@ impl Worker {
                 result,
             });
         });
+        self.download_tasks
+            .insert(key, (handle.abort_handle(), published));
+    }
+
+    /// Registers a download as running, for tests that send its result
+    /// themselves instead of running a task.
+    #[cfg(test)]
+    pub(super) fn expect_download(&mut self, chat: String, id: String, card: Option<usize>) {
+        let handle = tokio::spawn(async {}).abort_handle();
+        self.download_tasks
+            .insert((chat, id, card), (handle, PathBuf::new()));
+    }
+
+    /// Stops a running download. Its staging file goes with the task; a file
+    /// it already published goes too unless the archive records it.
+    fn cancel_download(&mut self, chat: ChatId, message: String, card: Option<usize>) {
+        let key = (chat, message, card);
+        let Some((handle, published)) = self.download_tasks.remove(&key) else {
+            return;
+        };
+        handle.abort();
+        self.downloads.remove(&key);
+        self.drop_unrecorded(&published);
+        let (chat, message, card) = key;
+        self.emit(Event::Media {
+            card,
+            chat,
+            message,
+            result: Err(crate::model::DOWNLOAD_CANCELLED.to_owned()),
+        });
+    }
+
+    /// Deletes a downloaded cache file no message records.
+    fn drop_unrecorded(&self, path: &Path) {
+        if !self.archive.file_in_use(path).unwrap_or(true) {
+            self.drop_cached_media(&[path.to_path_buf()]);
+        }
     }
 
     /// Keeps a motion photo's clip for its photo, which may not be here yet.
@@ -11379,6 +11547,15 @@ impl Worker {
         }
     }
 
+    /// Says which edit failed, so the interface can tell its writer.
+    pub(super) fn emit_edit_failed(&self, chat: &str, id: &str, blocked: bool) {
+        self.emit(Event::EditFailed {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+            blocked,
+        });
+    }
+
     /// Sends an edited body without notifying everyone for an existing mention.
     /// The interface already shows the new text; the archive takes it only
     /// once WhatsApp accepts the edit, and a refusal puts the original back.
@@ -11386,6 +11563,7 @@ impl Worker {
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
             self.emit_message(&chat, &id);
+            self.emit_edit_failed(&chat, &id, false);
             return;
         };
         let (message, content, mention_rows) =
@@ -11394,6 +11572,7 @@ impl Worker {
                 Err(_) => {
                     self.emit(Event::Error("Could not prepare the message edit".into()));
                     self.emit_message(&chat, &id);
+                    self.emit_edit_failed(&chat, &id, false);
                     return;
                 }
             };
@@ -11497,6 +11676,7 @@ impl Worker {
                 self.emit(Event::Error(error));
                 if newest {
                     self.emit_message(&chat, &id);
+                    self.emit_edit_failed(&chat, &id, false);
                 }
             }
         }
@@ -17460,7 +17640,14 @@ mod tests {
                 preview: None,
             })
             .await;
-        assert!(matches!(events.try_recv().unwrap(), Event::Error(_)));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::SendRefused {
+                unsent: Unsent::Text(_),
+                reason: Refusal::ReadOnly,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -20868,6 +21055,7 @@ mod receipt_tests {
             stars_recovered: true,
             stars_recovering: false,
             downloads: HashSet::new(),
+            download_tasks: HashMap::new(),
             read_sync: ReadSync::default(),
             favorite_chats: Default::default(),
             poll_decrypting: 0,
@@ -20880,6 +21068,11 @@ mod receipt_tests {
             older_ids_match: false,
             interactive_sending: HashMap::new(),
             awaiting_ack: HashMap::new(),
+            outbox_sending: None,
+            #[cfg(test)]
+            link_up_for_tests: None,
+            #[cfg(test)]
+            dispatched_queued: Vec::new(),
             send_turns: HashMap::new(),
             receipts_watch: None,
             receipts_pruned: Instant::now(),
@@ -25127,6 +25320,10 @@ mod receipt_tests {
                 chat: Some(group.into()),
             };
             for (command, unsent) in reply_sends(Some(target.clone())) {
+                if reason == Refusal::Offline && matches!(command, Command::SendText { .. }) {
+                    // Text waits in the outbox instead.
+                    continue;
+                }
                 worker.handle_command(command).await;
                 let refused: Vec<_> = events
                     .try_iter()
@@ -25440,6 +25637,10 @@ mod receipt_tests {
             (None, Refusal::Offline),
         ] {
             for (command, unsent) in reply_sends(quoting.map(crate::model::ReplyTarget::from)) {
+                if reason == Refusal::Offline && matches!(command, Command::SendText { .. }) {
+                    // Text waits in the outbox instead.
+                    continue;
+                }
                 let label = format!("{command:?}");
                 worker.handle_command(command).await;
                 let refused: Vec<_> = events
@@ -25486,6 +25687,10 @@ mod receipt_tests {
         let before = worker.archive.messages(PEER, None, 100).unwrap().len();
         for quoting in [None, Some("original")] {
             for (command, unsent) in reply_sends(quoting.map(Into::into)) {
+                if matches!(command, Command::SendText { .. }) {
+                    // Text waits in the outbox instead: see below.
+                    continue;
+                }
                 let label = format!("{command:?}");
                 worker.handle_command(command).await;
                 let refused: Vec<_> = events
@@ -25518,6 +25723,29 @@ mod receipt_tests {
         assert_eq!(
             worker.archive.messages(PEER, None, 100).unwrap().len(),
             before
+        );
+        // Text is the exception: it is stored pending and waits.
+        worker
+            .handle_command(Command::SendText {
+                chat: PEER.into(),
+                text: "Queued fixture".into(),
+                quoting: None,
+                mentions: Vec::new(),
+                preview: None,
+            })
+            .await;
+        let waiting = worker.archive.outbox().unwrap();
+        assert_eq!(waiting.len(), 1);
+        let row = worker
+            .archive
+            .message(PEER, &waiting[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, Delivery::Pending);
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::SendRefused { .. }))
         );
     }
 
@@ -28684,5 +28912,163 @@ mod extended_poll_tests {
         let mut message = wa::Message::default();
         message.poll_creation_message_v5 = MessageField::some(poll());
         assert!(matches!(classify(&message), Some(Content::Poll { .. })));
+    }
+}
+
+#[cfg(test)]
+mod download_cancel_tests {
+    use super::*;
+
+    const PEER: &str = "1@s.whatsapp.net";
+
+    fn cached(worker: &Worker, name: &str) -> PathBuf {
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        cache.join(name)
+    }
+
+    fn media_events(events: &std::sync::mpsc::Receiver<Event>) -> Vec<Result<PathBuf, String>> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Media { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_running_download_reports_it_and_leaves_no_file() {
+        let (mut worker, events, _commands, _wa) = receipt_tests::worker();
+        let published = cached(&worker, "cancel-fixture.jpg");
+        let key: (ChatId, String, Option<usize>) = (PEER.into(), "m1".into(), None);
+        worker.downloads.insert(key.clone());
+        worker.spawn_download(key.clone(), published.clone(), std::future::pending());
+        // As if the task had published before the cancel reached it.
+        std::fs::write(&published, b"jpeg").unwrap();
+
+        worker
+            .handle_command(Command::CancelDownload {
+                chat: PEER.into(),
+                message: "m1".into(),
+                card: None,
+            })
+            .await;
+
+        assert_eq!(
+            media_events(&events),
+            [Err(crate::model::DOWNLOAD_CANCELLED.to_owned())]
+        );
+        assert!(!published.exists());
+        assert!(!worker.downloads.contains(&key));
+        assert!(!worker.download_tasks.contains_key(&key));
+        // A cancel of something not downloading does nothing.
+        worker
+            .handle_command(Command::CancelDownload {
+                chat: PEER.into(),
+                message: "m1".into(),
+                card: None,
+            })
+            .await;
+        assert!(media_events(&events).is_empty());
+        // A new download of it starts (and, with no client, fails at once).
+        worker
+            .handle_command(Command::Download {
+                manual: true,
+                card: None,
+                chat: PEER.into(),
+                message: "m1".into(),
+            })
+            .await;
+        assert_eq!(
+            media_events(&events),
+            [Err("Not connected to WhatsApp".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_beats_a_finished_download_still_queued() {
+        let (mut worker, events, mut commands, _wa) = receipt_tests::worker();
+        let published = cached(&worker, "finished-fixture.jpg");
+        std::fs::write(&published, b"jpeg").unwrap();
+        let key: (ChatId, String, Option<usize>) = (PEER.into(), "m2".into(), None);
+        worker.downloads.insert(key.clone());
+        let done = published.clone();
+        worker.spawn_download(key, published.clone(), async move { Ok(done) });
+        let finished = commands.recv().await.expect("the task reports");
+        assert!(matches!(finished, Command::Downloaded { .. }));
+
+        worker
+            .handle_command(Command::CancelDownload {
+                chat: PEER.into(),
+                message: "m2".into(),
+                card: None,
+            })
+            .await;
+        worker.handle_command(finished).await;
+
+        assert_eq!(
+            media_events(&events),
+            [Err(crate::model::DOWNLOAD_CANCELLED.to_owned())]
+        );
+        assert!(!published.exists());
+    }
+
+    #[test]
+    fn automatic_downloads_never_ask_for_a_reupload() {
+        assert!(should_reupload(true, false));
+        assert!(!should_reupload(true, true));
+        assert!(!should_reupload(false, true));
+        assert_eq!(should_reupload(false, false), cfg!(feature = "desktop"));
+    }
+
+    #[test]
+    fn an_expired_file_without_a_reupload_is_unavailable() {
+        assert_eq!(
+            expired_outcome("HTTP 404".into(), true, false),
+            Err(crate::model::MEDIA_UNAVAILABLE.to_owned())
+        );
+        assert_eq!(
+            expired_outcome("timed out".into(), false, true),
+            Err("timed out".to_owned())
+        );
+        assert_eq!(expired_outcome("HTTP 410".into(), true, true), Ok(()));
+    }
+
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Full {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_full_device_is_reported_by_its_fixed_name() {
+        let mut writer = LimitedWriter::new(Full, 100, None);
+        let full = writer.full.clone();
+        let error = writer.write(b"bytes").unwrap_err();
+        assert_eq!(
+            download_failure(
+                full.load(std::sync::atomic::Ordering::Relaxed),
+                error.to_string()
+            ),
+            crate::model::STORAGE_FULL
+        );
+        assert_eq!(
+            io_failure(io::Error::from(io::ErrorKind::StorageFull)),
+            crate::model::STORAGE_FULL
+        );
+        assert_eq!(download_failure(false, "reset".into()), "reset");
     }
 }

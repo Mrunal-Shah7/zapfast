@@ -1,0 +1,379 @@
+//! The offline queue: text written while ZapFast could not send waits in the
+//! archive's outbox and goes out, oldest first and one at a time, once the
+//! link is up, the private chats are known and the blocklist has been read.
+//!
+//! The drain never awaits inside the worker: a group send asks the worker for
+//! its recipients, so each queued message is spawned like any other send and
+//! the next one starts from that send's `Command::Sent`.
+
+use super::*;
+
+impl Worker {
+    /// Whether a text written now has to wait in the outbox: there is no
+    /// connection, the private chats are not known yet, or older messages
+    /// still wait (a new one never overtakes them).
+    pub(super) fn must_queue(&self) -> bool {
+        !self.outbox_link_up()
+            || !self.privacy_ready
+            || self.outbox_sending.is_some()
+            || !self.archive.outbox_is_empty().unwrap_or(true)
+    }
+
+    /// Whether the link can carry a queued message now.
+    pub(super) fn outbox_link_up(&self) -> bool {
+        #[cfg(test)]
+        if let Some(up) = self.link_up_for_tests {
+            return up;
+        }
+        self.connected_client().is_some()
+    }
+
+    /// Tells the interface which messages still wait, oldest first.
+    pub(super) fn emit_outbox(&mut self) {
+        let waiting = self
+            .archive
+            .outbox()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.chat, row.id))
+            .collect();
+        self.emit(Event::Outbox(waiting));
+    }
+
+    /// Stores a composed text as pending and puts it at the back of the queue.
+    pub(super) fn queue_text(&mut self, chat: &ChatId, id: &str, expiration: Option<u32>) {
+        if let Err(error) = self
+            .archive
+            .queue_outgoing(chat, id, expiration, crate::util::now())
+        {
+            log::warn!("could not queue a message: {error}");
+            let _ = self
+                .archive
+                .set_status(chat, id, Delivery::Failed, crate::util::now());
+            self.awaiting_ack.remove(id);
+            self.emit_message(chat, id);
+            self.emit_chat(chat);
+            return;
+        }
+        self.emit_outbox();
+        self.drain_outbox();
+    }
+
+    /// Sends the oldest waiting message when nothing else from the queue is
+    /// in flight and the link, the private chats and the blocklist are ready.
+    /// Messages whose chat can no longer be written to end failed.
+    pub(super) fn drain_outbox(&mut self) {
+        loop {
+            if self.outbox_sending.is_some()
+                || !self.outbox_link_up()
+                || !self.privacy_ready
+                || self.blocklist.ids.is_none()
+                || self.blocklist.loading
+            {
+                return;
+            }
+            let Ok(Some(row)) = self.archive.first_outgoing() else {
+                return;
+            };
+            let (chat, id) = (row.chat.clone(), row.id.clone());
+            let message = match self.archive.raw(&chat, &id) {
+                Ok(Some(raw)) => wa::Message::decode_from_slice(&raw).ok(),
+                _ => None,
+            };
+            let jid = Self::jid_of(&chat);
+            let (Some(message), Some(jid)) = (message, jid) else {
+                // Its row went away (the chat was cleared) or cannot be read.
+                let _ = self.archive.dequeue(&chat, &id);
+                self.emit_outbox();
+                continue;
+            };
+            if !self.destination_writable(&chat) {
+                let _ = self.archive.dequeue(&chat, &id);
+                let _ = self
+                    .archive
+                    .set_status(&chat, &id, Delivery::Failed, crate::util::now());
+                self.awaiting_ack.remove(&id);
+                self.emit_message(&chat, &id);
+                self.emit_chat(&chat);
+                self.emit_outbox();
+                continue;
+            }
+            let _ = self.archive.dequeue(&chat, &id);
+            self.emit_outbox();
+            // Lost after a restart: the server's time still replaces the
+            // local stamp once WhatsApp accepts the message.
+            self.awaiting_ack
+                .insert(id.clone(), AwaitingAck::Message(chat.clone()));
+            self.outbox_sending = Some((chat.clone(), id.clone()));
+            self.dispatch_queued(chat, jid, id, message, row.expiration);
+            return;
+        }
+    }
+
+    /// Lets the next waiting message go once `id`, the one in flight, is
+    /// settled, sent or failed.
+    pub(super) fn advance_outbox(&mut self, id: &str) {
+        if self
+            .outbox_sending
+            .as_ref()
+            .is_some_and(|(_, sending)| sending == id)
+        {
+            self.outbox_sending = None;
+            self.drain_outbox();
+        }
+    }
+
+    fn dispatch_queued(
+        &mut self,
+        chat: ChatId,
+        jid: Jid,
+        id: String,
+        message: wa::Message,
+        expiration: Option<u32>,
+    ) {
+        #[cfg(test)]
+        if self.link_up_for_tests.is_some() {
+            self.dispatched_queued.push((chat, id));
+            return;
+        }
+        let Some(client) = self.connected_client() else {
+            // Checked just before; a link lost in between sends nothing, and
+            // the message ends failed so it can be tried again.
+            self.outbox_sending = None;
+            let _ = self
+                .archive
+                .set_status(&chat, &id, Delivery::Failed, crate::util::now());
+            self.awaiting_ack.remove(&id);
+            self.emit_message(&chat, &id);
+            self.emit_chat(&chat);
+            return;
+        };
+        tokio::spawn(send_outgoing(
+            client,
+            self.commands.clone(),
+            chat,
+            jid,
+            id,
+            message,
+            expiration,
+            None,
+        ));
+    }
+}
+
+/// An id for a message written without any client: the length and prefix of
+/// the ids `whatsapp-rust` makes, from 16 random bytes.
+pub(super) fn queued_message_id() -> String {
+    let bytes: [u8; 16] = rand::random();
+    let mut id = String::from("3EB0");
+    for byte in bytes {
+        id.push_str(&format!("{byte:02X}"));
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER: &str = "1@s.whatsapp.net";
+    const OTHER: &str = "2@s.whatsapp.net";
+
+    fn text(chat: &str, text: &str) -> Command {
+        Command::SendText {
+            chat: chat.into(),
+            text: text.into(),
+            quoting: None,
+            mentions: Vec::new(),
+            preview: None,
+        }
+    }
+
+    fn ready(worker: &mut Worker) {
+        worker.blocklist.ids = Some(Default::default());
+        worker.blocklist.loading = false;
+    }
+
+    fn queued(worker: &Worker) -> Vec<(String, String)> {
+        worker
+            .archive
+            .outbox()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.chat, row.id))
+            .collect()
+    }
+
+    fn text_of(worker: &Worker, chat: &str, id: &str) -> String {
+        match worker.archive.message(chat, id).unwrap().unwrap().content {
+            Content::Text { text, .. } => text,
+            other => panic!("not text: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn queued_ids_look_like_whatsapp_ids() {
+        let id = queued_message_id();
+        assert_eq!(id.len(), 36);
+        assert!(id.starts_with("3EB0"));
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        );
+        assert_ne!(id, queued_message_id());
+    }
+
+    #[tokio::test]
+    async fn an_offline_text_is_stored_pending_and_waits() {
+        let (mut worker, events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.handle_command(text(PEER, "First fixture")).await;
+
+        let waiting = queued(&worker);
+        assert_eq!(waiting.len(), 1);
+        let (chat, id) = &waiting[0];
+        assert_eq!(chat, PEER);
+        let row = worker.archive.message(PEER, id).unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Pending);
+        assert!(worker.archive.raw(PEER, id).unwrap().is_some());
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Outbox(w) if w.len() == 1))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::SendRefused { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn texts_written_before_the_private_chats_are_known_wait() {
+        let (mut worker, events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.privacy_ready = false;
+        worker.link_up_for_tests = Some(true);
+        ready(&mut worker);
+        worker.handle_command(text(PEER, "Early fixture")).await;
+        assert_eq!(queued(&worker).len(), 1);
+        assert!(worker.dispatched_queued.is_empty());
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::SendRefused { .. } | Event::Error(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_queue_drains_in_order_one_at_a_time() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.archive.ensure_chat(OTHER, "Other").unwrap();
+        for (chat, body) in [(PEER, "one"), (OTHER, "two")] {
+            worker.handle_command(text(chat, body)).await;
+        }
+        // The link returns; a text written now goes behind the waiting ones.
+        worker.link_up_for_tests = Some(true);
+        ready(&mut worker);
+        worker.handle_command(text(PEER, "three")).await;
+
+        // One is in flight, the rest wait.
+        assert_eq!(worker.dispatched_queued.len(), 1);
+        assert_eq!(queued(&worker).len(), 2);
+        let mut order = Vec::new();
+        while let Some((chat, id)) = worker.dispatched_queued.pop() {
+            order.push(text_of(&worker, &chat, &id));
+            assert!(worker.dispatched_queued.is_empty());
+            worker
+                .handle_command(Command::Sent {
+                    chat,
+                    id,
+                    error: None,
+                })
+                .await;
+        }
+        assert_eq!(order, ["one", "two", "three"]);
+        assert!(queued(&worker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_drain_waits_for_the_blocklist() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.handle_command(text(PEER, "one")).await;
+        worker.link_up_for_tests = Some(true);
+        worker.blocklist.loading = true;
+        worker.drain_outbox();
+        assert!(worker.dispatched_queued.is_empty());
+        ready(&mut worker);
+        worker.drain_outbox();
+        assert_eq!(worker.dispatched_queued.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_chat_blocked_or_closed_meanwhile_fails_its_waiting_message() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.archive.ensure_chat(OTHER, "Other").unwrap();
+        worker
+            .handle_command(text(PEER, "to a blocked contact"))
+            .await;
+        worker.handle_command(text(OTHER, "still fine")).await;
+        let blocked_id = queued(&worker)[0].1.clone();
+        worker.link_up_for_tests = Some(true);
+        ready(&mut worker);
+        worker.blocklist.ids.as_mut().unwrap().insert(PEER.into());
+        worker.drain_outbox();
+
+        let failed = worker.archive.message(PEER, &blocked_id).unwrap().unwrap();
+        assert_eq!(failed.status, Delivery::Failed);
+        assert_eq!(worker.dispatched_queued.len(), 1);
+        assert_eq!(worker.dispatched_queued[0].0, OTHER);
+        assert!(queued(&worker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_message_whose_chat_was_cleared_is_dropped() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.handle_command(text(PEER, "gone")).await;
+        let (_, id) = queued(&worker)[0].clone();
+        // The row is gone but the queue entry stays, as after a failed purge.
+        worker.archive.execute_for_tests(&format!(
+            "DELETE FROM messages WHERE chat = '{PEER}' AND id = '{id}'"
+        ));
+        worker.link_up_for_tests = Some(true);
+        ready(&mut worker);
+        worker.drain_outbox();
+        assert!(worker.dispatched_queued.is_empty());
+        assert!(queued(&worker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lost_link_stops_the_drain_until_the_next_connect() {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.handle_command(text(PEER, "one")).await;
+        worker.handle_command(text(PEER, "two")).await;
+        worker.link_up_for_tests = Some(true);
+        ready(&mut worker);
+        worker.drain_outbox();
+        let (chat, id) = worker.dispatched_queued.pop().unwrap();
+        worker.link_up_for_tests = Some(false);
+        worker
+            .handle_command(Command::Sent {
+                chat,
+                id,
+                error: Some("link lost".into()),
+            })
+            .await;
+        assert!(worker.dispatched_queued.is_empty());
+        assert_eq!(queued(&worker).len(), 1);
+        worker.link_up_for_tests = Some(true);
+        worker.drain_outbox();
+        assert_eq!(worker.dispatched_queued.len(), 1);
+    }
+}

@@ -689,6 +689,13 @@ pub struct ChatLink {
 /// list can be told apart from a cut one.
 pub const MEDIA_LIST_LIMIT: usize = 500;
 
+/// The failure a download reports when the reader cancelled it.
+pub const DOWNLOAD_CANCELLED: &str = "Download cancelled";
+/// The failure of an attachment WhatsApp's servers no longer hold.
+pub const MEDIA_UNAVAILABLE: &str = "No longer available on WhatsApp's servers";
+/// The failure of a download that found no room on the device.
+pub const STORAGE_FULL: &str = "Phone storage is full";
+
 /// What the info panel lists for one chat: its pictures and videos, its
 /// documents, and the web links in its text, each newest first.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1159,7 +1166,7 @@ pub const LIVE_LOCATION_LIMIT: i64 = 8 * 60 * 60;
 /// full-window viewer's album (`Command::LoadChatMedia`): what it is, when it
 /// arrived, and what a strip or grid needs to draw it before the file itself
 /// is loaded. Any view that lists a chat's photos and clips reads these.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MediaItem {
     pub id: String,
     /// For an interactive message's picture, which one: `None` for the
@@ -1172,6 +1179,22 @@ pub struct MediaItem {
     pub path: Option<std::path::PathBuf>,
     /// The stored thumbnail, drawn instead of decoding the file.
     pub thumbnail: Option<Vec<u8>>,
+    /// Who sent the message, as the archive stores it; empty when unknown.
+    pub sender: String,
+    pub from_me: bool,
+    /// The photo's or clip's caption; a card's text for a card picture.
+    pub caption: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// A clip's length.
+    pub seconds: Option<u32>,
+    /// The declared size in bytes; zero when unknown.
+    pub size: u64,
+    pub mime: String,
+    /// A round video message.
+    pub note: bool,
+    /// Any picture of an interactive message, its header included.
+    pub interactive: bool,
 }
 
 impl MediaItem {
@@ -1191,13 +1214,18 @@ impl MediaItem {
         thumbnail: Option<&[u8]>,
         exists: impl Fn(&Path) -> bool,
     ) -> Vec<MediaItem> {
-        let item = |card, video, path, thumbnail: Option<&[u8]>| MediaItem {
+        let item = |card, video, path, thumbnail: Option<&[u8]>, media: &Media| MediaItem {
             id: id.to_owned(),
             card,
             timestamp,
             video,
             path,
             thumbnail: thumbnail.map(<[u8]>::to_vec),
+            width: media.width,
+            height: media.height,
+            size: media.size,
+            mime: media.mime.clone(),
+            ..MediaItem::default()
         };
         if let Some(kind) = content.gallery_kind() {
             let path = content
@@ -1210,7 +1238,25 @@ impl MediaItem {
             {
                 return Vec::new();
             }
-            return vec![item(None, kind == GalleryKind::Video, path, thumbnail)];
+            let Some(media) = content.media() else {
+                return Vec::new();
+            };
+            let mut found = item(None, kind == GalleryKind::Video, path, thumbnail, media);
+            match content {
+                Content::Image { caption, .. } => found.caption = caption.clone(),
+                Content::Video {
+                    caption,
+                    seconds,
+                    note,
+                    ..
+                } => {
+                    found.caption = caption.clone();
+                    found.seconds = *seconds;
+                    found.note = *note;
+                }
+                _ => {}
+            }
+            return vec![found];
         }
         let Content::Interactive {
             card: Some(card), ..
@@ -1226,7 +1272,8 @@ impl MediaItem {
                     .map(|(index, entry)| (Some(index), entry)),
             )
             .filter_map(|(index, entry)| {
-                let path = entry.image.as_ref()?.path.clone().filter(|path| {
+                let media = entry.image.as_ref()?;
+                let path = media.path.clone().filter(|path| {
                     gallery_kind_for_path(path) == Some(GalleryKind::Photo) && exists(path)
                 })?;
                 // Each card keeps its own preview; the header image may only
@@ -1235,20 +1282,28 @@ impl MediaItem {
                     .thumbnail
                     .as_deref()
                     .or(thumbnail.filter(|_| index.is_none()));
-                Some(item(index, false, Some(path), preview))
+                let mut found = item(index, false, Some(path), preview, media);
+                found.caption = Some(entry.body.clone()).filter(|body| !body.is_empty());
+                found.interactive = true;
+                Some(found)
             })
             .collect()
     }
 
     /// The album items of a message already in memory, checking its files.
     pub fn of_message(message: &Message) -> Vec<MediaItem> {
-        Self::of_content(
+        let mut items = Self::of_content(
             &message.id,
             message.timestamp,
             &message.content,
             message.thumbnail.as_deref(),
             Path::is_file,
-        )
+        );
+        for item in &mut items {
+            item.sender.clone_from(&message.sender);
+            item.from_me = message.from_me;
+        }
+        items
     }
 }
 

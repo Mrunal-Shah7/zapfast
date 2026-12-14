@@ -23,6 +23,8 @@ mod favorites;
 pub use favorites::Favorite;
 mod labels;
 pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
+mod outbox;
+pub use outbox::OutboxRow;
 mod pins;
 pub use pins::{Pinned, Pinner};
 mod polls;
@@ -592,6 +594,7 @@ impl Archive {
         connection.execute_batch(labels::SCHEMA)?;
         connection.execute_batch(polls::SCHEMA)?;
         connection.execute_batch(drafts::SCHEMA)?;
+        connection.execute_batch(outbox::SCHEMA)?;
         connection.execute_batch(stickers::SCHEMA)?;
         connection.execute_batch(favorites::SCHEMA)?;
         connection.execute_batch(stars::SCHEMA)?;
@@ -1404,6 +1407,12 @@ impl Archive {
             "INSERT INTO drafts (chat, text, updated_at) SELECT ?2, text, updated_at FROM drafts WHERE chat = ?1
              ON CONFLICT(chat) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at
              WHERE excluded.updated_at > drafts.updated_at",
+            params![lid_chat, phone_chat],
+        )?;
+        // Waiting messages keep their place in the queue; the purge below drops
+        // any the phone-number chat already holds.
+        transaction.execute(
+            "UPDATE OR IGNORE outbox SET chat = ?2 WHERE chat = ?1",
             params![lid_chat, phone_chat],
         )?;
         let changed = self.connection.execute(
@@ -2345,6 +2354,7 @@ impl Archive {
             "poll_history",
             "local_chat_labels",
             "drafts",
+            "outbox",
             "stars",
         ] {
             self.connection.execute(
@@ -2368,7 +2378,7 @@ impl Archive {
         // The query walks the newest first, so the page is turned back round:
         // the strip and the stepping both read oldest to newest.
         let mut list = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, from_me FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              ORDER BY timestamp DESC, rowid DESC",
@@ -2409,7 +2419,7 @@ impl Archive {
         let ahead = limit / 2;
         let behind = limit - ahead;
         let mut list = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, from_me FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              AND (timestamp < ?2 OR (timestamp = ?2 AND rowid <= ?3))
@@ -2420,7 +2430,7 @@ impl Archive {
         )?;
         list.reverse();
         let mut newer = self.gallery_query(
-            "SELECT id, timestamp, content, thumbnail FROM messages
+            "SELECT id, timestamp, content, thumbnail, sender, from_me FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
              AND (timestamp > ?2 OR (timestamp = ?2 AND rowid > ?3))
@@ -2456,14 +2466,16 @@ impl Archive {
             let timestamp: i64 = row.get(1)?;
             let raw: String = row.get(2)?;
             let thumbnail: Option<Vec<u8>> = row.get(3)?;
-            Ok((id, timestamp, raw, thumbnail))
+            let sender: String = row.get(4)?;
+            let from_me: bool = row.get(5)?;
+            Ok((id, timestamp, raw, thumbnail, sender, from_me))
         })?;
         let mut list = Vec::new();
         for row in rows {
             if list.len() >= limit {
                 break;
             }
-            let (id, timestamp, raw, thumbnail) = row?;
+            let (id, timestamp, raw, thumbnail, sender, from_me) = row?;
             let content: Content = serde_json::from_str(&raw).unwrap_or(Content::Unsupported {
                 what: "unreadable".into(),
             });
@@ -2474,6 +2486,10 @@ impl Archive {
                 thumbnail.as_deref(),
                 Path::is_file,
             );
+            for item in &mut items {
+                item.sender.clone_from(&sender);
+                item.from_me = from_me;
+            }
             // A carousel's cards stay in their own order once the page is
             // turned back round.
             if newest_first {
@@ -3069,7 +3085,7 @@ impl Archive {
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(
-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
+            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM outbox; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes;",
         )
     }
 }
@@ -4787,7 +4803,8 @@ pub(crate) mod tests {
                      VALUES ('{chat}', 'p1', '{chat}', '{chat}', 'u1', 150, 0);
                  INSERT INTO group_receipts (chat, id, recipient) VALUES ('{chat}', 'm1', '{chat}');
                  INSERT INTO local_chat_labels (chat, label) VALUES ('{chat}', 'label-1');
-                 INSERT INTO drafts (chat, text, updated_at) VALUES ('{chat}', 'unsent', 150);"
+                 INSERT INTO drafts (chat, text, updated_at) VALUES ('{chat}', 'unsent', 150);
+                 INSERT INTO outbox (chat, id, queued_at) VALUES ('{chat}', 'm1', 150);"
             ))
             .expect("poll and receipt rows");
         for table in CHAT_TABLES {
@@ -4890,7 +4907,7 @@ pub(crate) mod tests {
     }
 
     /// Every table keyed by chat besides `chats` itself.
-    const CHAT_TABLES: [&str; 8] = [
+    const CHAT_TABLES: [&str; 9] = [
         "messages",
         "motion_clips",
         "group_receipts",
@@ -4899,6 +4916,7 @@ pub(crate) mod tests {
         "poll_votes",
         "local_chat_labels",
         "drafts",
+        "outbox",
     ];
 
     fn rows(archive: &Archive, table: &str, chat: &str) -> i64 {
@@ -5141,8 +5159,25 @@ pub(crate) mod tests {
             .set_chat_labels(lid, std::slice::from_ref(&label.id))
             .unwrap();
         archive.set_draft(lid, "unsent", 100).unwrap();
+        archive
+            .queue_outgoing(phone, "queued-first", None, 90)
+            .unwrap();
+        archive
+            .queue_outgoing(lid, "queued-on-lid", None, 100)
+            .unwrap();
 
         assert!(archive.put_lid("9", "1").unwrap());
+
+        // Waiting messages move with the chat and keep their order.
+        assert_eq!(
+            archive
+                .outbox()
+                .unwrap()
+                .iter()
+                .map(|row| (row.chat.as_str(), row.id.as_str()))
+                .collect::<Vec<_>>(),
+            [(phone, "queued-first"), (phone, "queued-on-lid")]
+        );
 
         let messages = archive.messages(phone, None, 50).unwrap();
         assert_eq!(messages.len(), 3);
@@ -7137,5 +7172,77 @@ mod media_path_tests {
             ids(archive.media_docs_links(chat, 2).expect("rows")),
             ["link"]
         );
+    }
+}
+
+#[cfg(test)]
+mod album_item_tests {
+    use super::*;
+    use crate::model::{InteractiveCard, Media};
+
+    fn media(mime: &str, size: u64, path: Option<PathBuf>) -> Media {
+        Media {
+            mime: mime.into(),
+            size,
+            width: Some(640),
+            height: Some(480),
+            album: None,
+            path,
+            state: Default::default(),
+        }
+    }
+
+    #[test]
+    fn album_items_carry_sender_caption_proportions_and_kind() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@g.us";
+        archive.ensure_chat(chat, "Fixture group").unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let card_file = folder.path().join("card.jpg");
+        std::fs::write(&card_file, b"jpeg").unwrap();
+
+        let mut photo = tests::message(chat, "photo", 100, false);
+        photo.sender = "2@s.whatsapp.net".into();
+        photo.content = Content::Image {
+            caption: Some("Fixture caption".into()),
+            media: media("image/jpeg", 2048, None),
+            motion: None,
+        };
+        let mut note = tests::message(chat, "note", 110, true);
+        note.content = Content::Video {
+            caption: None,
+            media: media("video/mp4", 4096, None),
+            seconds: Some(7),
+            gif: false,
+            note: true,
+        };
+        let mut card = tests::message(chat, "card", 120, false);
+        card.content = Content::Interactive {
+            text: "Fixture card".into(),
+            card: Some(Box::new(InteractiveCard {
+                body: "Fixture card".into(),
+                image: Some(media("image/jpeg", 512, Some(card_file))),
+                ..Default::default()
+            })),
+        };
+        for row in [&photo, &note, &card] {
+            archive.insert_message(row, None).unwrap();
+        }
+
+        let items = archive.gallery_around(chat, "note", 10).unwrap();
+        assert_eq!(items.len(), 3);
+        let photo = &items[0];
+        assert_eq!(photo.sender, "2@s.whatsapp.net");
+        assert!(!photo.from_me);
+        assert_eq!(photo.caption.as_deref(), Some("Fixture caption"));
+        assert_eq!((photo.width, photo.height), (Some(640), Some(480)));
+        assert_eq!((photo.size, photo.mime.as_str()), (2048, "image/jpeg"));
+        assert!(!photo.note && !photo.interactive);
+        let note = &items[1];
+        assert!(note.note && note.video && note.from_me);
+        assert_eq!(note.seconds, Some(7));
+        let card = &items[2];
+        assert!(card.interactive);
+        assert_eq!(card.caption.as_deref(), Some("Fixture card"));
     }
 }
