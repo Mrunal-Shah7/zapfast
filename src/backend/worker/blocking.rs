@@ -63,6 +63,7 @@ impl Worker {
         }
         self.blocklist.loading = false;
         self.publish_blocklist(None);
+        self.drain_outbox();
     }
 
     pub(super) fn set_blocked(&mut self, chat: ChatId, blocked: bool) {
@@ -206,6 +207,7 @@ impl Worker {
                 self.emit(Event::Error(
                     "Unblock this contact to send messages.".into(),
                 ));
+                self.emit_edit_failed(&chat, &id, true);
                 return;
             }
             Command::CreatePoll { chat, .. } => {
@@ -474,9 +476,13 @@ mod tests {
             .await;
         let events: Vec<_> = events.try_iter().collect();
         assert!(
-            matches!(events.as_slice(), [Event::MessageUpdated(message), Event::Error(error)]
+            matches!(events.as_slice(), [
+                Event::MessageUpdated(message),
+                Event::Error(error),
+                Event::EditFailed { id, blocked: true, .. },
+            ]
             if message.id == original.id && message.content == original.content
-                && error == "Unblock this contact to send messages.")
+                && error == "Unblock this contact to send messages." && *id == original.id)
         );
     }
 

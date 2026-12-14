@@ -350,6 +350,13 @@ pub enum Command {
         chat: ChatId,
         message: String,
     },
+    /// Stops a running download of a message's attachment or card picture;
+    /// nothing happens when it is not downloading.
+    CancelDownload {
+        chat: ChatId,
+        message: String,
+        card: Option<usize>,
+    },
     /// Downloads a motion photo's clip.
     DownloadMotion {
         chat: ChatId,
@@ -1305,6 +1312,15 @@ pub enum Event {
     Labels(Vec<crate::model::Label>),
     /// Unsent text stored for each chat, sent once at startup.
     Drafts(Vec<(ChatId, String)>),
+    /// The messages waiting in the outbox for the connection, oldest first.
+    Outbox(Vec<(ChatId, String)>),
+    /// A text edit WhatsApp or ZapFast did not accept; the message keeps its
+    /// text. `blocked` when the contact is blocked.
+    EditFailed {
+        chat: ChatId,
+        id: String,
+        blocked: bool,
+    },
     /// The starred messages of one chat, for the mark in the conversation.
     Stars {
         chat: ChatId,
@@ -1788,6 +1804,9 @@ pub enum Refusal {
     QuoteUnavailable,
     /// View-once sends must be one photo, not a document or batch.
     UnsupportedViewOnce,
+    /// The chat cannot be written to: only admins send, the group was left,
+    /// or it is a broadcast list.
+    ReadOnly,
 }
 
 /// The content of a refused send.

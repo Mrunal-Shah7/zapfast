@@ -397,6 +397,7 @@ mod tests {
             video: false,
             path: None,
             thumbnail: None,
+            ..Default::default()
         }
     }
 

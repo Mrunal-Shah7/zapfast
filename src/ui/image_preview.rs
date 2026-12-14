@@ -1153,6 +1153,7 @@ mod tile_tests {
                     video,
                     path: None,
                     thumbnail: Some(png.into_inner()),
+                    ..Default::default()
                 };
                 let rect = Rect::from_min_size(pos2(16.0, 16.0), Vec2::splat(THUMB));
                 let uri =
@@ -1236,6 +1237,7 @@ mod tile_tests {
                 video: false,
                 path: Some(path.clone()),
                 thumbnail: None,
+                ..Default::default()
             };
             let ctx = egui::Context::default();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1294,6 +1296,7 @@ mod tile_tests {
             video: false,
             path: Some(PathBuf::from("/photos/a.jpg")),
             thumbnail: Some(vec![1, 2, 3]),
+            ..Default::default()
         };
         assert_eq!(tile_of(&stored), Tile::Stored);
         let file_only = MediaItem {
