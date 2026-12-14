@@ -445,6 +445,10 @@ fn client(url: &reqwest::Url) -> Option<reqwest::Client> {
             }
         }))
         .no_proxy();
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.tls_certs_only(crate::proxy::android_roots());
+    }
     let proxied = if let Some(proxy) = crate::proxy::from_settings() {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url_for_preview(proxy.url())).ok()?);
         true

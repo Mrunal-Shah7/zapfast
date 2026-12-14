@@ -415,6 +415,16 @@ pub fn https_ready() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// The roots an Android reqwest client checks certificates against.
+/// reqwest otherwise uses rustls-platform-verifier, which on Android needs a
+/// JVM handle the core never gives it and aborts the process on first use.
+#[cfg(target_os = "android")]
+pub fn android_roots() -> impl Iterator<Item = reqwest::Certificate> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+}
+
 /// The Settings proxy as a reqwest proxy. reqwest reads the environment
 /// itself when this is `None`.
 pub fn reqwest_proxy() -> Option<reqwest::Proxy> {
