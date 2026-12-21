@@ -233,6 +233,14 @@ fn seconds_left(elapsed: Duration, moved: u64, rest: u64) -> Option<u32> {
 ///
 /// WhatsApp's declared file length is useful to reject an oversized attachment
 /// before connecting, but it is not trusted as the enforcement point.
+/// A running download: its task, the file it publishes, and the flag that
+/// stops its transfer.
+type RunningDownload = (
+    tokio::task::AbortHandle,
+    PathBuf,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
 struct LimitedWriter<W> {
     inner: W,
     limit: u64,
@@ -241,6 +249,9 @@ struct LimitedWriter<W> {
     /// Set when a write failed for lack of room, which the download's own
     /// error no longer tells once it is text.
     full: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by a cancel. The transfer runs on a blocking thread that aborting
+    /// its task does not stop, so the next write fails instead.
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<W> LimitedWriter<W> {
@@ -250,7 +261,14 @@ impl<W> LimitedWriter<W> {
             limit,
             progress,
             full: Arc::default(),
+            stop: None,
         }
+    }
+
+    /// Fails every write once `stop` is set.
+    fn stopped_by(mut self, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        self.stop = stop;
+        self
     }
 }
 
@@ -282,6 +300,13 @@ fn download_failure(full: bool, error: String) -> String {
 
 impl<W: Write + Seek> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let stopped = self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed));
+        if stopped {
+            return Err(io::Error::other(crate::model::DOWNLOAD_CANCELLED));
+        }
         let position = self.inner.stream_position()?;
         let remaining = self.limit.saturating_sub(position);
         if bytes.len() as u64 > remaining {
@@ -332,7 +357,18 @@ async fn download_attachment(
     path: &Path,
     limit: u64,
 ) -> Result<PathBuf, String> {
-    fetch_attachment(client, downloadable, dir, path, limit, false, None, None).await
+    fetch_attachment(
+        client,
+        downloadable,
+        dir,
+        path,
+        limit,
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 /// [`download_attachment`], and with `keep_others` a file already at `path`
@@ -349,6 +385,7 @@ async fn fetch_attachment(
     keep_others: bool,
     cache: Option<&Path>,
     progress: Option<Progress>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<PathBuf, String> {
     if downloadable.file_length().is_some_and(|size| size > limit) {
         return Err(ATTACHMENT_LIMIT_ERROR.to_owned());
@@ -356,7 +393,8 @@ async fn fetch_attachment(
     debug_assert_eq!(path.parent(), Some(dir));
     let (target, temporary, file) = stage_attachment(path, cache).await?;
     let _staged = Staged(temporary.clone());
-    let writer = LimitedWriter::new(file, limit, progress.zip(downloadable.file_length()));
+    let writer =
+        LimitedWriter::new(file, limit, progress.zip(downloadable.file_length())).stopped_by(stop);
     let full = writer.full.clone();
     let result = client
         .download_to_writer(downloadable, writer, Default::default())
@@ -1802,7 +1840,9 @@ struct Worker {
     /// Active attachment downloads by chat, message id, and carousel card.
     downloads: HashSet<(ChatId, String, Option<usize>)>,
     /// The running download tasks, with where each one publishes its file.
-    download_tasks: HashMap<(ChatId, String, Option<usize>), (tokio::task::AbortHandle, PathBuf)>,
+    /// Running downloads: the task, the file it publishes, and the flag that
+    /// stops its transfer.
+    download_tasks: HashMap<(ChatId, String, Option<usize>), RunningDownload>,
     /// Serial forward in flight. The next send waits for the running one.
     forward_queue: Option<ForwardQueue<ForwardJob>>,
     call: Option<calls::CallRuntime>,
@@ -10842,6 +10882,8 @@ impl Worker {
             .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
         let key = (chat, id.clone(), card);
         let published = path.clone();
+        let stop = Arc::<std::sync::atomic::AtomicBool>::default();
+        let task_stop = stop.clone();
         let task = async move {
             with_attachment_deadline(deadline, async {
                 match fetch_attachment(
@@ -10853,6 +10895,7 @@ impl Worker {
                     keep_others,
                     Some(&cache_path),
                     progress.clone(),
+                    Some(task_stop.clone()),
                 )
                 .await
                 {
@@ -10891,6 +10934,7 @@ impl Worker {
                                                     keep_others,
                                                     Some(&cache_path),
                                                     progress,
+                                                    Some(task_stop),
                                                 )
                                                 .await
                                             }
@@ -10911,7 +10955,7 @@ impl Worker {
             })
             .await
         };
-        self.spawn_download(key, published, task);
+        self.spawn_download(key, published, stop, task);
     }
 
     /// Runs one download, keeping what is needed to cancel it: its task and
@@ -10920,6 +10964,7 @@ impl Worker {
         &mut self,
         key: (ChatId, String, Option<usize>),
         published: PathBuf,
+        stop: Arc<std::sync::atomic::AtomicBool>,
         task: impl std::future::Future<Output = Result<PathBuf, String>> + Send + 'static,
     ) {
         let commands = self.commands.clone();
@@ -10934,7 +10979,7 @@ impl Worker {
             });
         });
         self.download_tasks
-            .insert(key, (handle.abort_handle(), published));
+            .insert(key, (handle.abort_handle(), published, stop));
     }
 
     /// Registers a download as running, for tests that send its result
@@ -10943,16 +10988,18 @@ impl Worker {
     pub(super) fn expect_download(&mut self, chat: String, id: String, card: Option<usize>) {
         let handle = tokio::spawn(async {}).abort_handle();
         self.download_tasks
-            .insert((chat, id, card), (handle, PathBuf::new()));
+            .insert((chat, id, card), (handle, PathBuf::new(), Arc::default()));
     }
 
     /// Stops a running download. Its staging file goes with the task; a file
     /// it already published goes too unless the archive records it.
     fn cancel_download(&mut self, chat: ChatId, message: String, card: Option<usize>) {
         let key = (chat, message, card);
-        let Some((handle, published)) = self.download_tasks.remove(&key) else {
+        let Some((handle, published, stop)) = self.download_tasks.remove(&key) else {
             return;
         };
+        // The transfer itself runs on a blocking thread; the flag stops it.
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         handle.abort();
         self.downloads.remove(&key);
         self.drop_unrecorded(&published);
@@ -16294,6 +16341,23 @@ mod tests {
         writer.seek(SeekFrom::Start(0)).expect("rewinds");
         writer.write_all(b"a").expect("writes again");
         assert_eq!(heard(&events), [25]);
+    }
+
+    /// A cancelled transfer's next write fails, and nothing more is reported:
+    /// aborting the task does not stop the blocking thread that writes.
+    #[test]
+    fn limited_writer_stops_once_cancelled() {
+        let (sender, events) = std::sync::mpsc::channel();
+        let stop = Arc::<std::sync::atomic::AtomicBool>::default();
+        let mut writer =
+            LimitedWriter::new(Cursor::new(Vec::new()), 100, Some((progress(sender), 4)))
+                .stopped_by(Some(stop.clone()));
+        writer.write_all(b"ab").expect("writes");
+        assert_eq!(heard(&events), [50]);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = writer.write_all(b"cd").unwrap_err();
+        assert_eq!(error.to_string(), crate::model::DOWNLOAD_CANCELLED);
+        assert!(heard(&events).is_empty());
     }
 
     /// An upload attempt that resumes at an offset sends the rest of the
@@ -28943,7 +29007,13 @@ mod download_cancel_tests {
         let published = cached(&worker, "cancel-fixture.jpg");
         let key: (ChatId, String, Option<usize>) = (PEER.into(), "m1".into(), None);
         worker.downloads.insert(key.clone());
-        worker.spawn_download(key.clone(), published.clone(), std::future::pending());
+        let stop = Arc::<std::sync::atomic::AtomicBool>::default();
+        worker.spawn_download(
+            key.clone(),
+            published.clone(),
+            stop.clone(),
+            std::future::pending(),
+        );
         // As if the task had published before the cancel reached it.
         std::fs::write(&published, b"jpeg").unwrap();
 
@@ -28962,6 +29032,10 @@ mod download_cancel_tests {
         assert!(!published.exists());
         assert!(!worker.downloads.contains(&key));
         assert!(!worker.download_tasks.contains_key(&key));
+        assert!(
+            stop.load(std::sync::atomic::Ordering::Relaxed),
+            "the transfer is told to stop"
+        );
         // A cancel of something not downloading does nothing.
         worker
             .handle_command(Command::CancelDownload {
@@ -28994,7 +29068,12 @@ mod download_cancel_tests {
         let key: (ChatId, String, Option<usize>) = (PEER.into(), "m2".into(), None);
         worker.downloads.insert(key.clone());
         let done = published.clone();
-        worker.spawn_download(key, published.clone(), async move { Ok(done) });
+        worker.spawn_download(
+            key,
+            published.clone(),
+            Arc::default(),
+            async move { Ok(done) },
+        );
         let finished = commands.recv().await.expect("the task reports");
         assert!(matches!(finished, Command::Downloaded { .. }));
 
