@@ -12698,18 +12698,35 @@ impl Worker {
     fn begin_reaction(&mut self, target: &Message, emoji: &str) -> u64 {
         self.reaction_number += 1;
         let number = self.reaction_number;
+        let shown = own_reaction(target);
+        let slot = self.reaction_slot(&target.chat, &target.id);
         let attempts = self
             .reaction_attempts
-            .entry((target.chat.clone(), target.id.clone()))
+            .entry(slot)
             .or_insert_with(|| ReactionAttempts {
                 waiting: HashMap::new(),
-                newest: (0, String::new()),
-                known: (0, own_reaction(target)),
+                newest: (0, shown.clone()),
+                known: (0, shown.clone()),
             });
+        if shown != attempts.newest.1 {
+            // Made on another device since our last one: WhatsApp has it.
+            attempts.known = (attempts.newest.0, shown);
+        }
         attempts.waiting.insert(number, emoji.to_owned());
         attempts.newest = (number, emoji.to_owned());
         self.show_own_reaction(&target.chat, &target.id, emoji);
         number
+    }
+
+    /// Where the reactions to a message are kept: under the id its chat had when the first of them
+    /// was sent, though the chat may have moved to its phone number since.
+    fn reaction_slot(&self, chat: &str, id: &str) -> (ChatId, String) {
+        let canonical = self.canonical_str(chat);
+        self.reaction_attempts
+            .keys()
+            .find(|(known, message)| message == id && self.canonical_str(known) == canonical)
+            .cloned()
+            .unwrap_or_else(|| (chat.to_owned(), id.to_owned()))
     }
 
     fn show_own_reaction(&self, chat: &str, id: &str, emoji: &str) {
@@ -12722,7 +12739,7 @@ impl Worker {
     /// refused newest one gives way to the last that WhatsApp has. The archive is left alone when
     /// it shows another reaction than ours from here: that one was made on another device.
     fn reaction_sent(&mut self, chat: ChatId, id: String, number: u64, sent: bool) {
-        let slot = (chat, id);
+        let slot = self.reaction_slot(&chat, &id);
         let Some(attempts) = self.reaction_attempts.get_mut(&slot) else {
             return;
         };
@@ -29377,6 +29394,12 @@ mod message_action_tests {
         own_reaction(&worker.archive.message(PEER, "m").unwrap().unwrap())
     }
 
+    /// Reacts to "m" as it stands, as `react` does.
+    fn begin(worker: &mut Worker, emoji: &str) -> u64 {
+        let target = worker.archive.message(PEER, "m").unwrap().unwrap();
+        worker.begin_reaction(&target, emoji)
+    }
+
     /// A worker with one message of ours, "m", in a chat with PEER.
     fn with_message() -> (Worker, std::sync::mpsc::Receiver<Event>, Message) {
         let (worker, events, _, _) = worker();
@@ -29494,15 +29517,14 @@ mod message_action_tests {
 
     #[test]
     fn a_refused_reaction_goes_back() {
-        let (mut worker, events, row) = with_message();
-        let first = worker.begin_reaction(&row, "👍");
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
         worker.reaction_sent(PEER.into(), "m".into(), first, true);
         assert_eq!(
             (reaction(&worker), failed_reactions(&events)),
             ("👍".into(), 0)
         );
-        let row = worker.archive.message(PEER, "m").unwrap().unwrap();
-        let second = worker.begin_reaction(&row, "🙏");
+        let second = begin(&mut worker, "🙏");
         assert_eq!(reaction(&worker), "🙏", "shown before WhatsApp answers");
         worker.reaction_sent(PEER.into(), "m".into(), second, false);
         assert_eq!(
@@ -29514,9 +29536,9 @@ mod message_action_tests {
 
     #[test]
     fn an_older_answer_after_the_newest_counts() {
-        let (mut worker, events, row) = with_message();
-        let first = worker.begin_reaction(&row, "👍");
-        let second = worker.begin_reaction(&row, "🙏");
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        let second = begin(&mut worker, "🙏");
         worker.reaction_sent(PEER.into(), "m".into(), second, false);
         assert_eq!(
             failed_reactions(&events),
@@ -29532,11 +29554,11 @@ mod message_action_tests {
 
     #[test]
     fn a_third_reaction_is_not_undone_by_the_first() {
-        let (mut worker, events, row) = with_message();
-        let first = worker.begin_reaction(&row, "👍");
-        let second = worker.begin_reaction(&row, "🙏");
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        let second = begin(&mut worker, "🙏");
         worker.reaction_sent(PEER.into(), "m".into(), second, true);
-        let third = worker.begin_reaction(&row, "😂");
+        let third = begin(&mut worker, "😂");
         worker.reaction_sent(PEER.into(), "m".into(), first, false);
         worker.reaction_sent(PEER.into(), "m".into(), third, true);
         assert_eq!(
@@ -29553,8 +29575,8 @@ mod message_action_tests {
 
     #[test]
     fn a_refused_reaction_keeps_one_from_the_phone() {
-        let (mut worker, events, row) = with_message();
-        let number = worker.begin_reaction(&row, "👍");
+        let (mut worker, events, _) = with_message();
+        let number = begin(&mut worker, "👍");
         worker
             .archive
             .set_reaction(PEER, "m", &worker.me(), true, "🎉")
@@ -29564,6 +29586,46 @@ mod message_action_tests {
             (reaction(&worker), failed_reactions(&events)),
             ("🎉".into(), 1)
         );
+    }
+
+    #[test]
+    fn one_from_the_phone_between_two_refused_ones_stays() {
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        worker
+            .archive
+            .set_reaction(PEER, "m", &worker.me(), true, "🎉")
+            .unwrap();
+        let second = begin(&mut worker, "😂");
+        worker.reaction_sent(PEER.into(), "m".into(), first, false);
+        worker.reaction_sent(PEER.into(), "m".into(), second, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("🎉".into(), 1)
+        );
+    }
+
+    /// A chat known by its privacy id moves to its phone number while reactions are on their way.
+    #[test]
+    fn reactions_follow_a_chat_that_moves() {
+        let (mut worker, events, _, _) = worker();
+        let lid = "4242@lid";
+        let mut row = own_message("m", 100);
+        row.chat = lid.into();
+        worker.archive.ensure_chat(lid, "Fixture").unwrap();
+        worker.archive.insert_message(&row, None).unwrap();
+        let first = worker.begin_reaction(&row, "👍");
+        worker.learn_lid("4242", PEER.split('@').next().unwrap());
+        let moved = worker.archive.message(PEER, "m").unwrap().unwrap();
+        assert_eq!(own_reaction(&moved), "👍");
+        let second = worker.begin_reaction(&moved, "🙏");
+        worker.reaction_sent(lid.into(), "m".into(), first, false);
+        worker.reaction_sent(PEER.into(), "m".into(), second, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            (String::new(), 1)
+        );
+        assert!(worker.reaction_attempts.is_empty());
     }
 
     #[tokio::test]
@@ -29590,8 +29652,8 @@ mod message_action_tests {
     /// An answer that outlives a logout belongs to the account that left.
     #[tokio::test]
     async fn a_reaction_answer_from_the_previous_account_is_ignored() {
-        let (mut worker, events, row) = with_message();
-        let number = worker.begin_reaction(&row, "👍");
+        let (mut worker, events, _) = with_message();
+        let number = begin(&mut worker, "👍");
         worker.star_session = 1;
         worker
             .handle_command(Command::ReactionSent {
