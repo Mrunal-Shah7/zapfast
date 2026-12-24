@@ -4596,6 +4596,9 @@ impl App {
                 // Page the archive again after phone history arrives.
                 conversation.complete = false;
             }
+            // For an embedding app: here the message shows its reactions as they are, and the
+            // copies show their own ticks.
+            Event::ReactionFailed { .. } | Event::Forwarded { .. } => {}
             Event::ReceiptsPrivacy { disabled } => self.account_receipts_off = disabled,
             Event::AccountPrivacy { values, failed } => {
                 self.account_privacy.apply_fetch(values, failed);
@@ -9108,6 +9111,7 @@ impl App {
                         chat,
                         message,
                         pinned,
+                        lasts: crate::model::PinFor::Week,
                     });
                 }
             }
@@ -20193,6 +20197,7 @@ mod tests {
                 by_me: true,
                 sender: String::new(),
             },
+            mentions: Vec::new(),
         }
     }
 

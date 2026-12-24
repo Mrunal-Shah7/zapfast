@@ -217,10 +217,11 @@ impl Worker {
                 });
                 return;
             }
-            _ => {
+            command => {
                 self.emit(Event::Error(
                     "Unblock this contact to send messages.".into(),
                 ));
+                self.answer_refused(&command);
                 return;
             }
         };
@@ -435,8 +436,13 @@ mod tests {
         assert!(worker.forward_queue.is_none());
         assert!(worker.archive.messages(group, None, 10).unwrap().is_empty());
         let events: Vec<_> = events.try_iter().collect();
-        assert!(matches!(events.as_slice(), [Event::Error(error)]
-            if error == "Unblock this contact to send messages."));
+        assert!(matches!(events.as_slice(), [
+            Event::Error(error),
+            Event::Forwarded { to_chat: first, copies: none, .. },
+            Event::Forwarded { to_chat: second, copies: neither, .. },
+        ] if error == "Unblock this contact to send messages."
+            && first == group && second == PEER
+            && none == neither && *none == [("forward-fixture".to_owned(), None)]));
     }
 
     #[tokio::test]

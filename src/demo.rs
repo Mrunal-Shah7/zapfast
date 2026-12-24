@@ -4131,6 +4131,7 @@ fn pin_sample(app: &mut App) {
                 by_me: true,
                 sender: String::new(),
             },
+            mentions: Vec::new(),
         });
     }
     app.chat_pins.insert(chat.into(), rows);
@@ -6593,6 +6594,7 @@ mod tests {
                     by_me: true,
                     sender: String::new(),
                 },
+                mentions: Vec::new(),
             }],
         );
         render(&mut app, &ctx);

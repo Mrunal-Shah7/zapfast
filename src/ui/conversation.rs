@@ -12963,6 +12963,7 @@ END:VCARD"
                 by_me: true,
                 sender: String::new(),
             },
+            mentions: Vec::new(),
         }
     }
 

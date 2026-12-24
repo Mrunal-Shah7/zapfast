@@ -76,7 +76,8 @@ use crate::archive::Archive;
 use crate::model::UploadGate;
 use crate::model::{
     ATTACHMENT_DOWNLOAD_LIMIT, Chat, ChatId, ChatKind, Contact, Content, Delivery, Gif, GifError,
-    GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, Quoted, Reaction,
+    GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, PinFor, Quoted,
+    Reaction,
 };
 use crate::paths::AccountDirs;
 use crate::privacy::{self, PrivacyChoice, PrivacyKind};
@@ -1103,6 +1104,8 @@ pub async fn run(
         account_session: 0,
         early_acks: HashMap::new(),
         pin_generation: HashMap::new(),
+        reaction_attempts: HashMap::new(),
+        reaction_number: 0,
         withheld_pages: Vec::new(),
         dirs,
         events,
@@ -1633,6 +1636,11 @@ struct Worker {
     /// Latest pin or unpin attempt per message. A finished request whose
     /// generation is older than this is dropped.
     pin_generation: HashMap<(String, String), u64>,
+    /// Our reactions on their way, by chat and message.
+    reaction_attempts: HashMap<(ChatId, String), ReactionAttempts>,
+    /// The last number given to a reaction. It never starts over, so a late answer cannot be
+    /// taken for a newer reaction's.
+    reaction_number: u64,
     /// Transcript pages asked for while private content was withheld. Their
     /// answers never reached the interface, which still waits for them, so
     /// they are read again once content is shown (#180).
@@ -1853,6 +1861,18 @@ struct Worker {
     /// The devices the call screen was last handed, kept so a device that goes away can be named
     /// by the description the user saw in the picker rather than by its node name.
     call_devices: crate::calls::DeviceList,
+}
+
+/// Our reactions to one message that WhatsApp has not all answered. They are sent side by side, so
+/// the answers come in any order; what the message ends up with is settled by the last of them.
+struct ReactionAttempts {
+    /// The reactions without an answer yet, by number.
+    waiting: HashMap<u64, String>,
+    /// The newest reaction, and its number.
+    newest: (u64, String),
+    /// The newest reaction WhatsApp is known to have ("" for none), and its number: 0 for the one
+    /// from before these attempts.
+    known: (u64, String),
 }
 
 /// A queued forward: where it goes, the protobuf, and its disappearing timer.
@@ -5019,6 +5039,7 @@ impl Worker {
         self.star_generation.clear();
         self.archive_requests.clear();
         self.pin_generation.clear();
+        self.reaction_attempts.clear();
         // Pin answers carry the same session as star answers.
         self.star_session = self.star_session.wrapping_add(1);
         // A change or ack sent under the old account belongs to that account:
@@ -7624,6 +7645,7 @@ impl Worker {
                 });
             } else {
                 self.emit(Event::Error(error));
+                self.answer_refused(&command);
             }
             return;
         }
@@ -7949,6 +7971,7 @@ impl Worker {
             Command::DeleteLocal { chat, id } => {
                 self.delete_message_for_me(chat, id);
             }
+            Command::DeleteHere { chat, id } => self.delete_failed_here(&chat, &id),
             Command::MessageDeletedForMe {
                 generation,
                 chat,
@@ -9006,6 +9029,17 @@ impl Worker {
                 message,
                 emoji,
             } => self.react(chat, message, emoji),
+            Command::ReactionSent {
+                chat,
+                id,
+                number,
+                session,
+                sent,
+            } => {
+                if session == self.star_session {
+                    self.reaction_sent(chat, id, number, sent);
+                }
+            }
             Command::LeaveGroup { chat, archive } => {
                 self.leave_group(chat, archive).await;
             }
@@ -9142,7 +9176,8 @@ impl Worker {
                 chat,
                 message,
                 pinned,
-            } => self.set_pin(chat, message, pinned),
+                lasts,
+            } => self.set_pin(chat, message, pinned, lasts),
             Command::MessagePinned {
                 chat,
                 message,
@@ -10233,6 +10268,9 @@ impl Worker {
             } else {
                 format!("Messages can be forwarded to up to {limit} chats at once")
             }));
+            for to_chat in &to_chats {
+                self.forwarded_nothing(&from_chat, &messages, to_chat);
+            }
             return;
         }
         for to_chat in to_chats {
@@ -10240,25 +10278,44 @@ impl Worker {
         }
     }
 
+    /// Answers a chat of a forward that puts nothing in it.
+    fn forwarded_nothing(&self, from_chat: &str, messages: &[String], to_chat: &str) {
+        self.emit(Event::Forwarded {
+            from_chat: from_chat.to_owned(),
+            to_chat: to_chat.to_owned(),
+            copies: messages.iter().map(|id| (id.clone(), None)).collect(),
+        });
+    }
+
+    /// Tells whoever asked for a command that was refused whole what became of it, where the
+    /// error's text alone would leave them waiting.
+    fn answer_refused(&self, command: &Command) {
+        match command {
+            Command::Forward {
+                from_chat,
+                messages,
+                to_chats,
+            } => {
+                for to_chat in to_chats {
+                    self.forwarded_nothing(from_chat, messages, to_chat);
+                }
+            }
+            Command::React { chat, message, .. } => self.emit(Event::ReactionFailed {
+                chat: chat.clone(),
+                message: message.clone(),
+            }),
+            _ => {}
+        }
+    }
+
     /// Prepares archived copies and queues each destination behind active sends.
     fn forward_messages(&mut self, from_chat: ChatId, messages: Vec<String>, to_chat: ChatId) {
-        let Some(client) = self.connected_client() else {
+        let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&to_chat)) else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
+            self.forwarded_nothing(&from_chat, &messages, &to_chat);
             return;
         };
-        let Some(jid) = Self::jid_of(&to_chat) else {
-            self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
-            return;
-        };
-        let jobs: Vec<_> = messages
-            .iter()
-            .filter_map(|message| {
-                self.forward_job(&from_chat, message, &to_chat)
-                    .map(|(id, message, expiration)| {
-                        (id, (to_chat.clone(), jid.clone(), message, expiration))
-                    })
-            })
-            .collect();
+        let jobs = self.store_forwards(&from_chat, messages, &to_chat, &jid);
         if jobs.is_empty() {
             return;
         }
@@ -10285,6 +10342,32 @@ impl Worker {
             expiration,
             None,
         ));
+    }
+
+    /// Files the copies a forward makes in one chat and says which they are, before any of them
+    /// is on its way.
+    fn store_forwards(
+        &mut self,
+        from_chat: &ChatId,
+        messages: Vec<String>,
+        to_chat: &ChatId,
+        jid: &Jid,
+    ) -> Vec<(String, ForwardJob)> {
+        let mut jobs = Vec::new();
+        let mut copies = Vec::new();
+        for message in messages {
+            let job = self.forward_job(from_chat, &message, to_chat);
+            copies.push((message, job.as_ref().map(|(id, ..)| id.clone())));
+            jobs.extend(job.map(|(id, message, expiration)| {
+                (id, (to_chat.clone(), jid.clone(), message, expiration))
+            }));
+        }
+        self.emit(Event::Forwarded {
+            from_chat: from_chat.clone(),
+            to_chat: to_chat.clone(),
+            copies,
+        });
+        jobs
     }
 
     /// Starts the next queued forward once `id` reports its first tick, or its
@@ -10477,6 +10560,11 @@ impl Worker {
         );
         row.forwarded = !own;
         self.store_message(row, Some(message.encode_to_vec()), None);
+        // A copy the archive did not take would be sent with nothing here to show for it.
+        if !matches!(self.archive.message(to_chat, &id), Ok(Some(_))) {
+            self.emit(Event::Error("The forwarded copy was not stored".to_owned()));
+            return None;
+        }
         Some((id, message, expiration))
     }
 
@@ -11826,6 +11914,19 @@ impl Worker {
         });
     }
 
+    /// Removes a message of ours that failed to send. One still waiting for its answer may have
+    /// reached WhatsApp, so it goes through [`Self::delete_message_for_me`] instead.
+    fn delete_failed_here(&mut self, chat: &str, id: &str) {
+        match self.archive.message(chat, id) {
+            Ok(Some(message)) if message.from_me && message.status == Delivery::Failed => {
+                self.delete_message_here(chat, id);
+            }
+            _ => self.emit(Event::Error(
+                "Only a message that was not sent can be deleted from this device alone".to_owned(),
+            )),
+        }
+    }
+
     /// Retries interrupted deletions after reconnect without relying on redelivery.
     fn retry_message_removals(&mut self) {
         self.retry_confirmed_message_removals();
@@ -12559,31 +12660,122 @@ impl Worker {
     fn react(&mut self, chat: ChatId, id: String, emoji: String) {
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
+            self.emit(Event::ReactionFailed { chat, message: id });
             return;
         };
         let Ok(Some(target)) = self.archive.message(&chat, &id) else {
+            self.emit(Event::ReactionFailed { chat, message: id });
             return;
         };
-        let me = self.me();
-        if let Ok(Some(updated)) = self.archive.set_reaction(&chat, &id, &me, true, &emoji) {
-            self.emit(Event::MessageUpdated(Box::new(updated)));
-        }
+        let number = self.begin_reaction(&target, &emoji);
+        let session = self.star_session;
+        let commands = self.commands.clone();
         let key = {
             let mut proto = wa::MessageKey::default();
             proto.remote_jid = Some(chat.clone());
             proto.from_me = Some(target.from_me);
-            proto.id = Some(id);
+            proto.id = Some(id.clone());
             proto.participant = (jid.is_group() && !target.from_me).then(|| target.sender.clone());
             proto
         };
         tokio::spawn(async move {
-            if client.send_reaction_raw(jid, key, &emoji).await.is_err() {
+            let sent = client.send_reaction_raw(jid, key, &emoji).await.is_ok();
+            if !sent {
                 log::warn!("could not send a reaction");
             }
+            let _ = commands.send(Command::ReactionSent {
+                chat,
+                id,
+                number,
+                session,
+                sent,
+            });
         });
     }
 
-    /// Pins or unpins one message for everyone in the chat, for seven days.
+    /// Shows our reaction to `target` at once, and remembers what WhatsApp has until it answers.
+    /// Returns the reaction's number.
+    fn begin_reaction(&mut self, target: &Message, emoji: &str) -> u64 {
+        self.reaction_number += 1;
+        let number = self.reaction_number;
+        let shown = own_reaction(target);
+        let slot = self.reaction_slot(&target.chat, &target.id);
+        let attempts = self
+            .reaction_attempts
+            .entry(slot)
+            .or_insert_with(|| ReactionAttempts {
+                waiting: HashMap::new(),
+                newest: (0, shown.clone()),
+                known: (0, shown.clone()),
+            });
+        if shown != attempts.newest.1 {
+            // Made on another device since our last one: WhatsApp has it.
+            attempts.known = (attempts.newest.0, shown);
+        }
+        attempts.waiting.insert(number, emoji.to_owned());
+        attempts.newest = (number, emoji.to_owned());
+        self.show_own_reaction(&target.chat, &target.id, emoji);
+        number
+    }
+
+    /// Where the reactions to a message are kept: under the id its chat had when the first of them
+    /// was sent, though the chat may have moved to its phone number since.
+    fn reaction_slot(&self, chat: &str, id: &str) -> (ChatId, String) {
+        let canonical = self.canonical_str(chat);
+        self.reaction_attempts
+            .keys()
+            .find(|(known, message)| message == id && self.canonical_str(known) == canonical)
+            .cloned()
+            .unwrap_or_else(|| (chat.to_owned(), id.to_owned()))
+    }
+
+    fn show_own_reaction(&self, chat: &str, id: &str, emoji: &str) {
+        if let Ok(Some(updated)) = self.archive.set_reaction(chat, id, &self.me(), true, emoji) {
+            self.emit(Event::MessageUpdated(Box::new(updated)));
+        }
+    }
+
+    /// Takes WhatsApp's answer to one of our reactions. Once none is left without an answer, a
+    /// refused newest one gives way to the last that WhatsApp has. The archive is left alone when
+    /// it shows another reaction than ours from here: that one was made on another device.
+    fn reaction_sent(&mut self, chat: ChatId, id: String, number: u64, sent: bool) {
+        let slot = self.reaction_slot(&chat, &id);
+        let Some(attempts) = self.reaction_attempts.get_mut(&slot) else {
+            return;
+        };
+        let Some(emoji) = attempts.waiting.remove(&number) else {
+            return;
+        };
+        if sent && number > attempts.known.0 {
+            attempts.known = (number, emoji);
+        }
+        if !attempts.waiting.is_empty() {
+            return;
+        }
+        let Some(attempts) = self.reaction_attempts.remove(&slot) else {
+            return;
+        };
+        if attempts.known.0 == attempts.newest.0 {
+            return;
+        }
+        // The chat may have moved to its phone number meanwhile.
+        let chat = self.canonical_str(&slot.0);
+        let shown = self
+            .archive
+            .message(&chat, &slot.1)
+            .ok()
+            .flatten()
+            .map(|message| own_reaction(&message));
+        if shown.as_deref() == Some(attempts.newest.1.as_str()) {
+            self.show_own_reaction(&chat, &slot.1, &attempts.known.1);
+        }
+        self.emit(Event::ReactionFailed {
+            chat,
+            message: slot.1,
+        });
+    }
+
+    /// Pins or unpins one message for everyone in the chat.
     /// The archive is written only once WhatsApp answers, so a request that
     /// never reaches the phone leaves nothing behind.
     fn next_pin_generation(&mut self, chat: &str, id: &str) -> u64 {
@@ -12595,11 +12787,12 @@ impl Worker {
         *slot
     }
 
-    fn set_pin(&mut self, chat: ChatId, id: String, pinned: bool) {
+    fn set_pin(&mut self, chat: ChatId, id: String, pinned: bool, lasts: PinFor) {
         let generation = self.next_pin_generation(&chat, &id);
         let session = self.star_session;
         let commands = self.commands.clone();
         let now = crate::util::now();
+        let expires_at = now + lasts.secs();
         if pinned && self.archive.pin_full(&chat, &id, now).unwrap_or(true) {
             self.emit(Event::Error(
                 "This chat already has three pinned messages".to_owned(),
@@ -12614,7 +12807,7 @@ impl Worker {
                 at: now,
                 generation,
                 session,
-                expires_at: now + PIN_SECS,
+                expires_at,
                 result: Err("Not connected to WhatsApp".to_owned()),
             });
             return;
@@ -12627,7 +12820,7 @@ impl Worker {
                 at: now,
                 generation,
                 session,
-                expires_at: now + PIN_SECS,
+                expires_at,
                 result: Err("This message is not stored on this computer".to_owned()),
             });
             return;
@@ -12636,14 +12829,13 @@ impl Worker {
         let participant = (jid.is_group() && !from_me)
             .then(|| target.sender.clone())
             .and_then(|sender| Self::jid_of(&sender));
-        let expires_at = now + PIN_SECS;
         tokio::spawn(async move {
             let target = whatsapp_rust::MessageId::new(&id).and_then(|message_id| {
                 whatsapp_rust::MessageRef::new(&jid, message_id, participant.as_ref(), from_me)
             });
             let result = match target {
                 Ok(target) if pinned => client
-                    .pin_message(&target, PinDuration::Days7)
+                    .pin_message(&target, pin_duration(lasts))
                     .await
                     .map(|_| ())
                     .map_err(|error| error.to_string()),
@@ -12714,10 +12906,19 @@ impl Worker {
     /// Hands one chat's active pins to the interface.
     fn emit_pins(&self, chat: &str) {
         match self.archive.chat_pins(chat, crate::util::now()) {
-            Ok(items) => self.emit(Event::Pins {
-                chat: chat.to_owned(),
-                items,
-            }),
+            Ok(mut items) => {
+                for item in &mut items {
+                    // As for a message: a privacy id may have been mapped since.
+                    item.pinner.sender = self.canonical_str(&item.pinner.sender);
+                    for mention in &mut item.mentions {
+                        mention.id = self.canonical_str(&mention.id);
+                    }
+                }
+                self.emit(Event::Pins {
+                    chat: chat.to_owned(),
+                    items,
+                });
+            }
             Err(error) => self.emit(Event::Error(error.to_string())),
         }
     }
@@ -15333,6 +15534,25 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         poll_updates,
         reactions,
         pins,
+    }
+}
+
+/// Our own reaction to a message; "" for none.
+fn own_reaction(message: &Message) -> String {
+    message
+        .reactions
+        .iter()
+        .find(|reaction| reaction.from_me)
+        .map(|reaction| reaction.emoji.clone())
+        .unwrap_or_default()
+}
+
+/// The library's name for how long a pin lasts.
+fn pin_duration(lasts: PinFor) -> PinDuration {
+    match lasts {
+        PinFor::Day => PinDuration::Hours24,
+        PinFor::Week => PinDuration::Days7,
+        PinFor::Month => PinDuration::Days30,
     }
 }
 
@@ -21038,6 +21258,8 @@ mod receipt_tests {
             account_session: 0,
             early_acks: HashMap::new(),
             pin_generation: HashMap::new(),
+            reaction_attempts: HashMap::new(),
+            reaction_number: 0,
             withheld_pages: Vec::new(),
             dirs: crate::paths::AppDirs::under(&root).as_account(),
             events,
@@ -29149,5 +29371,434 @@ mod download_cancel_tests {
             crate::model::STORAGE_FULL
         );
         assert_eq!(download_failure(false, "reset".into()), "reset");
+    }
+}
+
+/// What an embedding app asks of single messages: pins with a time, reactions that WhatsApp may
+/// refuse, deleting what was never sent, and which copies a forward made.
+#[cfg(test)]
+mod message_action_tests {
+    use super::*;
+    use receipt_tests::{PEER, own_message, worker};
+
+    const OTHER: &str = "15550003333@s.whatsapp.net";
+
+    fn failed_reactions(events: &std::sync::mpsc::Receiver<Event>) -> usize {
+        events
+            .try_iter()
+            .filter(|event| matches!(event, Event::ReactionFailed { chat, message } if chat == PEER && message == "m"))
+            .count()
+    }
+
+    fn reaction(worker: &Worker) -> String {
+        own_reaction(&worker.archive.message(PEER, "m").unwrap().unwrap())
+    }
+
+    /// Reacts to "m" as it stands, as `react` does.
+    fn begin(worker: &mut Worker, emoji: &str) -> u64 {
+        let target = worker.archive.message(PEER, "m").unwrap().unwrap();
+        worker.begin_reaction(&target, emoji)
+    }
+
+    /// A worker with one message of ours, "m", in a chat with PEER.
+    fn with_message() -> (Worker, std::sync::mpsc::Receiver<Event>, Message) {
+        let (worker, events, _, _) = worker();
+        let row = own_message("m", 100);
+        worker.archive.insert_message(&row, None).unwrap();
+        (worker, events, row)
+    }
+
+    fn copies(events: &std::sync::mpsc::Receiver<Event>) -> Vec<(ChatId, Vec<bool>)> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Forwarded {
+                    to_chat, copies, ..
+                } => Some((
+                    to_chat,
+                    copies.iter().map(|(_, copy)| copy.is_some()).collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Built but never run: it makes message ids, and nothing is connected.
+    async fn give_client(worker: &mut Worker) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        directory
+    }
+
+    #[tokio::test]
+    async fn a_pin_lasts_as_asked() {
+        const DAY: i64 = 24 * 60 * 60;
+        for (lasts, seconds, library) in [
+            (PinFor::Day, DAY, PinDuration::Hours24),
+            (PinFor::Week, 7 * DAY, PinDuration::Days7),
+            (PinFor::Month, 30 * DAY, PinDuration::Days30),
+        ] {
+            let (mut worker, _events, mut inbox, _) = worker();
+            worker
+                .handle_command(Command::SetMessagePinned {
+                    chat: PEER.into(),
+                    message: "m".into(),
+                    pinned: true,
+                    lasts,
+                })
+                .await;
+            // Without a connection the answer comes at once, with the same expiry.
+            let Ok(Command::MessagePinned { at, expires_at, .. }) = inbox.try_recv() else {
+                panic!("an answer");
+            };
+            assert_eq!(expires_at - at, seconds);
+            assert_eq!(pin_duration(lasts), library);
+        }
+    }
+
+    #[test]
+    fn a_message_being_deleted_is_no_pin() {
+        let (worker, _events, row) = with_message();
+        worker.archive.pin(PEER, "m", 10, 1_000).unwrap();
+        worker.archive.mark_revoking(PEER, "m").unwrap();
+        assert!(worker.archive.chat_pins(PEER, 50).unwrap().is_empty());
+        // WhatsApp refused the delete: the message is back, and so is its pin.
+        worker
+            .archive
+            .set_content(PEER, "m", &row.content, false)
+            .unwrap();
+        assert_eq!(worker.archive.chat_pins(PEER, 50).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pins_name_people_by_their_known_ids() {
+        let (mut worker, events, _) = with_message();
+        let mut row = own_message("named", 200);
+        row.content = Content::text("ask @4242");
+        row.mentions = vec![MentionRef {
+            user: "4242".into(),
+            id: "4242@lid".into(),
+        }];
+        worker.archive.insert_message(&row, None).unwrap();
+        worker
+            .archive
+            .pin_from(
+                PEER,
+                "named",
+                crate::util::now(),
+                i64::MAX,
+                &crate::archive::Pinner {
+                    by_me: false,
+                    sender: "4242@lid".into(),
+                },
+            )
+            .unwrap();
+        worker.lid_to_pn.insert("4242".into(), "15550003333".into());
+        worker.emit_pins(PEER);
+        let pins: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Pins { items, .. } => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].mentions[0].user, "4242");
+        assert_eq!(pins[0].mentions[0].id, OTHER);
+        assert_eq!(pins[0].pinner.sender, OTHER, "and who pinned it");
+    }
+
+    #[test]
+    fn a_refused_reaction_goes_back() {
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        worker.reaction_sent(PEER.into(), "m".into(), first, true);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("👍".into(), 0)
+        );
+        let second = begin(&mut worker, "🙏");
+        assert_eq!(reaction(&worker), "🙏", "shown before WhatsApp answers");
+        worker.reaction_sent(PEER.into(), "m".into(), second, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("👍".into(), 1)
+        );
+        assert!(worker.reaction_attempts.is_empty());
+    }
+
+    #[test]
+    fn an_older_answer_after_the_newest_counts() {
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        let second = begin(&mut worker, "🙏");
+        worker.reaction_sent(PEER.into(), "m".into(), second, false);
+        assert_eq!(
+            failed_reactions(&events),
+            0,
+            "the first may still get there"
+        );
+        worker.reaction_sent(PEER.into(), "m".into(), first, true);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("👍".into(), 1)
+        );
+    }
+
+    #[test]
+    fn a_third_reaction_is_not_undone_by_the_first() {
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        let second = begin(&mut worker, "🙏");
+        worker.reaction_sent(PEER.into(), "m".into(), second, true);
+        let third = begin(&mut worker, "😂");
+        worker.reaction_sent(PEER.into(), "m".into(), first, false);
+        worker.reaction_sent(PEER.into(), "m".into(), third, true);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("😂".into(), 0)
+        );
+        // An answer nobody waits for changes nothing.
+        worker.reaction_sent(PEER.into(), "m".into(), first, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("😂".into(), 0)
+        );
+    }
+
+    #[test]
+    fn a_refused_reaction_keeps_one_from_the_phone() {
+        let (mut worker, events, _) = with_message();
+        let number = begin(&mut worker, "👍");
+        worker
+            .archive
+            .set_reaction(PEER, "m", &worker.me(), true, "🎉")
+            .unwrap();
+        worker.reaction_sent(PEER.into(), "m".into(), number, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("🎉".into(), 1)
+        );
+    }
+
+    #[test]
+    fn one_from_the_phone_between_two_refused_ones_stays() {
+        let (mut worker, events, _) = with_message();
+        let first = begin(&mut worker, "👍");
+        worker
+            .archive
+            .set_reaction(PEER, "m", &worker.me(), true, "🎉")
+            .unwrap();
+        let second = begin(&mut worker, "😂");
+        worker.reaction_sent(PEER.into(), "m".into(), first, false);
+        worker.reaction_sent(PEER.into(), "m".into(), second, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("🎉".into(), 1)
+        );
+    }
+
+    /// A chat known by its privacy id moves to its phone number while reactions are on their way.
+    #[test]
+    fn reactions_follow_a_chat_that_moves() {
+        let (mut worker, events, _, _) = worker();
+        let lid = "4242@lid";
+        let mut row = own_message("m", 100);
+        row.chat = lid.into();
+        worker.archive.ensure_chat(lid, "Fixture").unwrap();
+        worker.archive.insert_message(&row, None).unwrap();
+        let first = worker.begin_reaction(&row, "👍");
+        worker.learn_lid("4242", PEER.split('@').next().unwrap());
+        let moved = worker.archive.message(PEER, "m").unwrap().unwrap();
+        assert_eq!(own_reaction(&moved), "👍");
+        let second = worker.begin_reaction(&moved, "🙏");
+        worker.reaction_sent(lid.into(), "m".into(), first, false);
+        worker.reaction_sent(PEER.into(), "m".into(), second, false);
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            (String::new(), 1)
+        );
+        assert!(worker.reaction_attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reaction_that_cannot_go_says_so() {
+        for blocked in [false, true] {
+            let (mut worker, events, _) = with_message();
+            if blocked {
+                worker.blocklist.ids = Some([PEER.into()].into());
+            }
+            worker
+                .handle_command(Command::React {
+                    chat: PEER.into(),
+                    message: "m".into(),
+                    emoji: "👍".into(),
+                })
+                .await;
+            assert_eq!(
+                (reaction(&worker), failed_reactions(&events)),
+                (String::new(), 1)
+            );
+        }
+    }
+
+    /// An answer that outlives a logout belongs to the account that left.
+    #[tokio::test]
+    async fn a_reaction_answer_from_the_previous_account_is_ignored() {
+        let (mut worker, events, _) = with_message();
+        let number = begin(&mut worker, "👍");
+        worker.star_session = 1;
+        worker
+            .handle_command(Command::ReactionSent {
+                chat: PEER.into(),
+                id: "m".into(),
+                number,
+                session: 0,
+                sent: false,
+            })
+            .await;
+        assert_eq!(
+            (reaction(&worker), failed_reactions(&events)),
+            ("👍".into(), 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_here_takes_only_what_failed() {
+        let (mut worker, events, _, _) = worker();
+        worker.me_pn = Some("15550001111@s.whatsapp.net".into());
+        for (id, status, from_me) in [
+            ("failed", Delivery::Failed, true),
+            ("pending", Delivery::Pending, true),
+            ("sent", Delivery::Sent, true),
+            ("theirs", Delivery::None, false),
+        ] {
+            let mut row = own_message(id, 100);
+            row.status = status;
+            row.from_me = from_me;
+            worker.archive.insert_message(&row, None).unwrap();
+        }
+        for id in ["failed", "pending", "sent", "theirs"] {
+            worker
+                .handle_command(Command::DeleteHere {
+                    chat: PEER.into(),
+                    id: id.into(),
+                })
+                .await;
+            let gone = worker.archive.message(PEER, id).unwrap().is_none();
+            let events: Vec<_> = events.try_iter().collect();
+            let told = events
+                .iter()
+                .any(|event| matches!(event, Event::MessageDeleted { id: it, .. } if it == id));
+            let refused = events.iter().any(|event| matches!(event, Event::Error(_)));
+            assert_eq!(
+                (gone, told, refused),
+                match id {
+                    "failed" => (true, true, false),
+                    _ => (false, false, true),
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forward_names_its_copies() {
+        let (mut worker, events, _) = with_message();
+        let _directory = give_client(&mut worker).await;
+        let raw = wa::Message::text("hi").encode_to_vec();
+        worker
+            .archive
+            .insert_message(&own_message("whole", 200), Some(&raw))
+            .unwrap();
+        let jid = Worker::jid_of(OTHER).unwrap();
+        // "m" has no stored original, so it cannot be copied.
+        let jobs = worker.store_forwards(
+            &PEER.to_owned(),
+            vec!["m".into(), "whole".into()],
+            &OTHER.to_owned(),
+            &jid,
+        );
+        assert_eq!(jobs.len(), 1);
+        let named: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Forwarded {
+                    from_chat,
+                    to_chat,
+                    copies,
+                } => Some((from_chat, to_chat, copies)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [(
+                PEER.to_owned(),
+                OTHER.to_owned(),
+                vec![
+                    ("m".to_owned(), None),
+                    ("whole".to_owned(), Some(jobs[0].0.clone())),
+                ],
+            )]
+        );
+        let copy = worker.archive.message(OTHER, &jobs[0].0).unwrap().unwrap();
+        assert_eq!(copy.status, Delivery::Pending);
+    }
+
+    #[tokio::test]
+    async fn a_refused_forward_names_none() {
+        // No connection; over the limit; one chat cannot be written to; the locks are not known.
+        for case in 0..4 {
+            let (mut worker, events, _) = with_message();
+            let mut to_chats: Vec<ChatId> = vec![OTHER.into(), "15550004444@s.whatsapp.net".into()];
+            match case {
+                1 => to_chats.extend((0..4).map(|n| format!("1555001{n:04}@s.whatsapp.net"))),
+                2 => to_chats.push("15550005555@broadcast".into()),
+                3 => worker.privacy_ready = false,
+                _ => {}
+            }
+            worker
+                .handle_command(Command::Forward {
+                    from_chat: PEER.into(),
+                    messages: vec!["m".into()],
+                    to_chats: to_chats.clone(),
+                })
+                .await;
+            let expected: Vec<_> = to_chats
+                .into_iter()
+                .map(|chat| (chat, vec![false]))
+                .collect();
+            assert_eq!(copies(&events), expected, "case {case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_was_not_stored_is_not_sent() {
+        let (mut worker, events, _) = with_message();
+        let _directory = give_client(&mut worker).await;
+        let raw = wa::Message::text("hi").encode_to_vec();
+        worker
+            .archive
+            .insert_message(&own_message("whole", 200), Some(&raw))
+            .unwrap();
+        // Deleted through a time still to come: the archive takes nothing older.
+        worker.archive.ensure_chat(OTHER, "Fixture").unwrap();
+        worker.remove_chat(OTHER, crate::util::now() + 1_000, false);
+        let jid = Worker::jid_of(OTHER).unwrap();
+        let jobs = worker.store_forwards(
+            &PEER.to_owned(),
+            vec!["whole".into()],
+            &OTHER.to_owned(),
+            &jid,
+        );
+        assert!(jobs.is_empty());
+        assert_eq!(copies(&events), [(OTHER.to_owned(), vec![false])]);
     }
 }
