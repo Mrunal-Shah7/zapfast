@@ -2762,6 +2762,26 @@ pub enum Scroll {
     Bottom,
 }
 
+/// How long a message stays pinned for everyone: the three times WhatsApp offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinFor {
+    Day,
+    #[default]
+    Week,
+    Month,
+}
+
+impl PinFor {
+    pub fn secs(self) -> i64 {
+        const DAY: i64 = 24 * 60 * 60;
+        match self {
+            Self::Day => DAY,
+            Self::Week => 7 * DAY,
+            Self::Month => 30 * DAY,
+        }
+    }
+}
+
 /// How many chats a message may be forwarded to at once, as on WhatsApp.
 pub const FORWARD_LIMIT: usize = 5;
 

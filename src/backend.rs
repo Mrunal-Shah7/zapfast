@@ -483,6 +483,12 @@ pub enum Command {
         chat: ChatId,
         id: String,
     },
+    /// Removes one of our messages that failed to send from this device only: WhatsApp never had
+    /// it, so nobody is told. Any other message is refused.
+    DeleteHere {
+        chat: ChatId,
+        id: String,
+    },
     /// Completion of the account's deletion sync, before removing our copy.
     MessageDeletedForMe {
         generation: u64,
@@ -1012,6 +1018,17 @@ pub enum Command {
         chat: ChatId,
         message: String,
         pinned: bool,
+        /// How long a pin lasts; an unpin ignores it.
+        lasts: crate::model::PinFor,
+    },
+    /// Internal: how sending one of our reactions ended.
+    ReactionSent {
+        chat: ChatId,
+        id: String,
+        number: u64,
+        /// The link it was sent on, as for `MessagePinned`.
+        session: u64,
+        sent: bool,
     },
     /// Result of a pin or unpin request.
     MessagePinned {
@@ -1370,6 +1387,20 @@ pub enum Event {
     Pins {
         chat: ChatId,
         items: Vec<crate::archive::Pinned>,
+    },
+    /// Our reaction to a message did not reach WhatsApp. The message shows what WhatsApp has
+    /// again; its `MessageUpdated` came before this.
+    ReactionFailed {
+        chat: ChatId,
+        message: String,
+    },
+    /// What a forward made in one of the chats it was aimed at, sent once for each of them and
+    /// before any of the copies is sent or fails: every message asked for, oldest first, with the
+    /// id of its copy, or `None` when it was not copied.
+    Forwarded {
+        from_chat: ChatId,
+        to_chat: ChatId,
+        copies: Vec<(String, Option<String>)>,
     },
     /// A pin the server accepted, or refused, for one message.
     PinChanged {

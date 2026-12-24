@@ -60,6 +60,8 @@ pub struct Pinned {
     pub sent_at: i64,
     /// Who made the pin, for the notice in the chat.
     pub pinner: Pinner,
+    /// The people `text` mentions, to be named in it.
+    pub mentions: Vec<crate::model::MentionRef>,
 }
 
 impl Archive {
@@ -166,15 +168,16 @@ impl Archive {
         Ok(ids)
     }
 
-    /// Active pins of one chat in pin order (newest first).
+    /// Active pins of one chat in pin order (newest first). A message being deleted for everyone
+    /// keeps its pin until WhatsApp accepts, but is not shown as one.
     pub fn chat_pins(&self, chat: &str, now: i64) -> Result<Vec<Pinned>> {
         self.pinned_rows(
             "SELECT p.chat, p.id, p.pinned_at, p.expires_at, m.content, m.from_me, m.timestamp,
-                    p.by_me, p.sender
+                    p.by_me, p.sender, m.mentions
              FROM message_pins p JOIN messages m ON m.chat = p.chat AND m.id = p.id
              WHERE p.chat = ?1 AND p.pinned = 1 AND p.expires_at > ?2
-             ORDER BY p.pinned_at DESC, p.rowid DESC LIMIT ?3",
-            params![chat, now, MAX_ACTIVE as i64],
+             ORDER BY p.pinned_at DESC, p.rowid DESC",
+            params![chat, now],
         )
     }
 
@@ -186,7 +189,11 @@ impl Archive {
                 serde_json::from_str(&raw).unwrap_or(crate::model::Content::Unsupported {
                     what: "pinned".to_owned(),
                 });
-            Ok(Pinned {
+            if matches!(content, crate::model::Content::Revoked) {
+                return Ok(None);
+            }
+            let mentions: String = row.get(9)?;
+            Ok(Some(Pinned {
                 chat: row.get(0)?,
                 id: row.get(1)?,
                 pinned_at: row.get(2)?,
@@ -199,11 +206,15 @@ impl Archive {
                     by_me: row.get(7)?,
                     sender: row.get(8)?,
                 },
-            })
+                mentions: serde_json::from_str(&mentions).unwrap_or_default(),
+            }))
         })?;
         let mut list = Vec::new();
         for row in rows {
-            list.push(row?);
+            if list.len() == MAX_ACTIVE {
+                break;
+            }
+            list.extend(row?);
         }
         Ok(list)
     }
