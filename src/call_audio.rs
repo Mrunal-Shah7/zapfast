@@ -261,17 +261,17 @@ pub fn microphones() -> Vec<(String, String)> {
 /// when the device is renamed and tells apart two with the same name. Devices that only swallow
 /// sound (ALSA's `null`) are not listed.
 pub fn speakers() -> Vec<(String, String)> {
-    match fastframe_audio::output_devices() {
-        Ok(devices) => dedupe(
-            devices
+    match crate::audio::speakers() {
+        Ok(outputs) => dedupe(
+            outputs
                 .into_iter()
-                .map(|device| {
-                    let label = if device.name.is_empty() {
+                .map(|(id, name)| {
+                    let label = if name.is_empty() {
                         "Speaker".to_owned()
                     } else {
-                        device.name
+                        name
                     };
-                    (device.id.as_str().to_owned(), label)
+                    (id, label)
                 })
                 .collect(),
         ),
@@ -317,12 +317,9 @@ fn input_available(selected: Option<&str>) -> bool {
 
 /// Whether the speaker a call would really open can be had.
 fn output_available(selected: Option<&str>) -> bool {
-    let listed: Option<Vec<String>> = fastframe_audio::output_devices().ok().map(|devices| {
-        devices
-            .into_iter()
-            .map(|device| device.id.as_str().to_owned())
-            .collect()
-    });
+    let listed: Option<Vec<String>> = crate::audio::speakers()
+        .ok()
+        .map(|outputs| outputs.into_iter().map(|(id, _)| id).collect());
     let any = listed.as_ref().is_some_and(|ids| !ids.is_empty());
     chosen_available(selected, listed.as_deref(), || any)
 }
@@ -463,9 +460,9 @@ fn open_sink(device: Option<&str>, far_end: &FarEnd) -> Result<Sink, String> {
         Some(id) => {
             // fastframe-audio plays the default when an id matches nothing; the call wants to
             // know, so it can say the device it picked is gone.
-            let listed = fastframe_audio::output_devices()
+            let listed = crate::audio::speakers()
                 .map_err(|error| format!("the output devices could not be listed: {error}"))?;
-            if !listed.iter().any(|device| device.id.as_str() == id) {
+            if !listed.iter().any(|(known, _)| known == id) {
                 return Err(format!("the speaker {id} is not available"));
             }
             fastframe_audio::Device::Id(fastframe_audio::DeviceId::new(id))

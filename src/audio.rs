@@ -33,8 +33,23 @@ mod output;
 const CALL_STREAM: &str = "Call";
 
 pub use microphone::{Microphone, microphones};
-pub(crate) use output::{MixOutput, Monitor};
+pub(crate) use output::{MixOutput, Monitor, speakers};
 pub use output::{Output, open_output};
+
+const ANDROID: bool = cfg!(target_os = "android");
+
+/// What opening a microphone or a speaker says on Android.
+const NO_SOUND: &str = "This device has no sound ZapFast can open";
+
+/// Asks the platform's sound system, or gives `without` on Android.
+///
+/// There, cpal reaches the system through `ndk-context`, which panics until the embedding app
+/// hands it a context. Nothing does, and the app is built to abort on a panic, so listing the
+/// devices for an incoming call closed it. Sound will come from the embedding app; until then
+/// the core finds no device, as on a machine without one.
+fn ask_sound<T>(android: bool, without: T, ask: impl FnOnce() -> T) -> T {
+    if android { without } else { ask() }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -1032,6 +1047,16 @@ pub fn recording_path(dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asking Android's sound system ends the app (see [`ask_sound`]), so nothing may ask it.
+    #[test]
+    fn android_is_never_asked_for_a_sound_device() {
+        let listed: Result<Vec<String>, String> = ask_sound(true, Ok(Vec::new()), || {
+            panic!("android context was not initialized")
+        });
+        assert_eq!(listed, Ok(Vec::new()));
+        assert_eq!(ask_sound(false, 0, || 2), 2);
+    }
 
     #[test]
     fn a_low_rate_file_is_bounded_by_its_time_not_its_samples() {
