@@ -76,9 +76,11 @@ impl Microphone {
             role: call.then_some(fastframe_audio::StreamRole::Communication),
             ..InputOptions::default()
         };
-        let input = Input::open(options, tap).map_err(|error| match error {
-            fastframe_audio::OpenError::NoDevice => "No microphone available".to_owned(),
-            error => format!("Could not open the microphone: {error}"),
+        let input = super::ask_sound(super::ANDROID, Err(super::NO_SOUND.to_owned()), || {
+            Input::open(options, tap).map_err(|error| match error {
+                fastframe_audio::OpenError::NoDevice => "No microphone available".to_owned(),
+                error => format!("Could not open the microphone: {error}"),
+            })
         })?;
         let opened = (input.sample_rate(), input.channels());
         log::info!(
@@ -174,14 +176,16 @@ impl Iterator for Microphone {
     }
 }
 
-/// The microphones this machine offers, as `(id, name)`; nothing is opened.
+/// The microphones this machine offers, as `(id, name)`; nothing is opened. None on Android.
 pub fn microphones() -> Result<Vec<(String, String)>, String> {
-    fastframe_audio::input_devices()
-        .map(|devices| {
-            devices
-                .into_iter()
-                .map(|device| (device.id.as_str().to_owned(), device.name))
-                .collect()
-        })
-        .map_err(|error| error.to_string())
+    super::ask_sound(super::ANDROID, Ok(Vec::new()), || {
+        fastframe_audio::input_devices()
+            .map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|device| (device.id.as_str().to_owned(), device.name))
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    })
 }

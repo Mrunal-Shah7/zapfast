@@ -105,6 +105,20 @@ impl Render for Mix {
     }
 }
 
+/// The speakers this machine offers, as `(id, name)`; nothing is opened. None on Android.
+pub(crate) fn speakers() -> Result<Vec<(String, String)>, String> {
+    super::ask_sound(super::ANDROID, Ok(Vec::new()), || {
+        fastframe_audio::output_devices()
+            .map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|device| (device.id.as_str().to_owned(), device.name))
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    })
+}
+
 /// An output playing a rodio mixer, with the mixer to add to.
 pub(crate) struct MixOutput {
     output: fastframe_audio::Output<Mix>,
@@ -145,8 +159,9 @@ impl MixOutput {
             ..fastframe_audio::OutputOptions::default()
         };
         let (mix, slot) = Mix::new(monitor);
-        let output =
-            fastframe_audio::Output::open(options, mix).map_err(|error| error.to_string())?;
+        let output = super::ask_sound(super::ANDROID, Err(super::NO_SOUND.to_owned()), || {
+            fastframe_audio::Output::open(options, mix).map_err(|error| error.to_string())
+        })?;
         let mixer = slot
             .take()
             .ok_or_else(|| "the output opened without a format".to_owned())?;
