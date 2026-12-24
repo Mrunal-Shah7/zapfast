@@ -12890,8 +12890,12 @@ impl Worker {
     fn emit_pins(&self, chat: &str) {
         match self.archive.chat_pins(chat, crate::util::now()) {
             Ok(mut items) => {
-                for mention in items.iter_mut().flat_map(|item| &mut item.mentions) {
-                    mention.id = self.canonical_str(&mention.id);
+                for item in &mut items {
+                    // As for a message: a privacy id may have been mapped since.
+                    item.pinner.sender = self.canonical_str(&item.pinner.sender);
+                    for mention in &mut item.mentions {
+                        mention.id = self.canonical_str(&mention.id);
+                    }
                 }
                 self.emit(Event::Pins {
                     chat: chat.to_owned(),
@@ -29450,7 +29454,7 @@ mod message_action_tests {
     }
 
     #[test]
-    fn pins_carry_their_mentions() {
+    fn pins_name_people_by_their_known_ids() {
         let (mut worker, events, _) = with_message();
         let mut row = own_message("named", 200);
         row.content = Content::text("ask @4242");
@@ -29461,7 +29465,16 @@ mod message_action_tests {
         worker.archive.insert_message(&row, None).unwrap();
         worker
             .archive
-            .pin(PEER, "named", crate::util::now(), i64::MAX)
+            .pin_from(
+                PEER,
+                "named",
+                crate::util::now(),
+                i64::MAX,
+                &crate::archive::Pinner {
+                    by_me: false,
+                    sender: "4242@lid".into(),
+                },
+            )
             .unwrap();
         worker.lid_to_pn.insert("4242".into(), "15550003333".into());
         worker.emit_pins(PEER);
@@ -29476,6 +29489,7 @@ mod message_action_tests {
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].mentions[0].user, "4242");
         assert_eq!(pins[0].mentions[0].id, OTHER);
+        assert_eq!(pins[0].pinner.sender, OTHER, "and who pinned it");
     }
 
     #[test]
