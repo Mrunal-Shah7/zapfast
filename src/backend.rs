@@ -158,6 +158,52 @@ pub struct SendTurn {
     pub generation: u64,
     /// Settles this attachment's send against the reader's cancel.
     pub gate: crate::model::UploadGate,
+    /// Who is told how the send ends, for one asked for with `SendUpload`.
+    pub caller: Option<String>,
+}
+
+/// One file to send, whose fate is told in `Event::UploadOutcome`.
+#[derive(Debug)]
+pub struct UploadRequest {
+    /// Chosen by whoever asks: it names this send in `UploadProgress` and
+    /// `UploadOutcome`, and no other one while it is on its way.
+    pub caller: String,
+    pub chat: ChatId,
+    pub path: PathBuf,
+    /// The name it goes out under, instead of the one in `path`.
+    pub name: Option<String>,
+    /// Its type, instead of the one its extension suggests.
+    pub mime: Option<String>,
+    pub document: bool,
+    pub view_once: bool,
+    pub caption: Option<String>,
+    pub mentions: Vec<String>,
+    pub quoting: Option<crate::model::ReplyTarget>,
+}
+
+/// How a `SendUpload` goes. `Stored` comes at most once and before the end;
+/// exactly one of the others ends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadResult {
+    /// The file is uploaded, and its message is about to be archived.
+    Stored {
+        id: String,
+    },
+    Sent {
+        id: String,
+    },
+    Cancelled,
+    /// It did not go, as far as is known here, and no message is left of it.
+    Failed(UploadFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadFailure {
+    Refused(Refusal),
+    /// The file is gone, empty or cannot be read.
+    Unreadable,
+    Network,
+    Other,
 }
 
 #[derive(Debug)]
@@ -516,6 +562,15 @@ pub enum Command {
         mentions: Vec<String>,
         /// The message the first file replies to.
         quoting: Option<crate::model::ReplyTarget>,
+    },
+    /// Sends one file and tells `UploadRequest::caller` how it went, with no
+    /// `Event::SendRefused` or `Event::Error` of its own.
+    SendUpload(Box<UploadRequest>),
+    /// Internal: a `SendUpload` ended before its message was made.
+    UploadFailed {
+        caller: String,
+        chat: ChatId,
+        result: UploadResult,
     },
     /// Sends a clipboard image as straight-alpha RGBA.
     SendImage {
@@ -1551,6 +1606,8 @@ pub enum Event {
     /// at 0, comes before it is prepared.
     UploadProgress {
         id: u64,
+        /// Who asked for it, for a `SendUpload`.
+        caller: Option<String>,
         gate: crate::model::UploadGate,
         chat: ChatId,
         name: String,
@@ -1560,6 +1617,12 @@ pub enum Event {
     /// The upload with this id is over, sent or not.
     UploadEnded {
         id: u64,
+    },
+    /// How the `SendUpload` of `caller` went.
+    UploadOutcome {
+        caller: String,
+        chat: ChatId,
+        result: UploadResult,
     },
     /// A motion photo's clip finished downloading, or failed.
     Motion {

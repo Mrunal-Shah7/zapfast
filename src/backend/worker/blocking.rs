@@ -162,6 +162,10 @@ impl Worker {
                     caption,
                 },
             ),
+            Command::SendUpload(request) => {
+                self.upload_refused(request.caller, request.chat, Refusal::Blocked);
+                return;
+            }
             Command::SendImage {
                 chat,
                 width,

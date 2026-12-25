@@ -4494,6 +4494,7 @@ impl App {
             }
             Event::UploadProgress {
                 id,
+                caller: _,
                 gate,
                 chat,
                 name,
@@ -4517,6 +4518,8 @@ impl App {
                 None => {}
             },
             Event::UploadEnded { id } => self.uploads.retain(|upload| upload.id != id),
+            // Only for a send asked for with `SendUpload`, which the window does not use.
+            Event::UploadOutcome { .. } => {}
             Event::Motion {
                 chat,
                 message,
@@ -17322,6 +17325,7 @@ mod tests {
             },
             Event::UploadProgress {
                 id: 7,
+                caller: None,
                 gate: crate::model::UploadGate::default(),
                 chat: chat.clone(),
                 name: "a.pdf".into(),
@@ -17330,6 +17334,7 @@ mod tests {
             },
             Event::UploadProgress {
                 id: 7,
+                caller: None,
                 gate: crate::model::UploadGate::default(),
                 chat: chat.clone(),
                 name: "a.pdf".into(),
@@ -17383,6 +17388,7 @@ mod tests {
         let gate = crate::model::UploadGate::default();
         let upload = |percent| Event::UploadProgress {
             id: 7,
+            caller: None,
             gate: gate.clone(),
             chat: "1@s.whatsapp.net".into(),
             name: "a.pdf".into(),
@@ -17414,6 +17420,7 @@ mod tests {
         events
             .send(Event::UploadProgress {
                 id: 7,
+                caller: None,
                 gate: gate.clone(),
                 chat: "1@s.whatsapp.net".into(),
                 name: "a.pdf".into(),
