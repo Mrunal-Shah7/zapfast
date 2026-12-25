@@ -83,6 +83,7 @@ fn start_uploads(app: &mut App) {
 fn upload(app: &App, id: u64, name: &str, percent: u8, seconds_left: Option<u32>) {
     app.backend.deliver_demo_event(Event::UploadProgress {
         id,
+        caller: None,
         gate: UploadGate::default(),
         chat: super::super::SAMPLES[0].id.to_owned(),
         name: name.to_owned(),

@@ -68,8 +68,8 @@ mod stickers;
 mod write_batching;
 
 use super::{
-    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent, Waker,
-    read_sync::ReadSync,
+    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent,
+    UploadFailure, UploadRequest, UploadResult, Waker, read_sync::ReadSync,
 };
 use crate::app::PAGE;
 use crate::archive::Archive;
@@ -1206,6 +1206,7 @@ pub async fn run(
         #[cfg(test)]
         dispatched_queued: Vec::new(),
         send_turns: HashMap::new(),
+        uploads_out: HashMap::new(),
         receipts_watch: None,
         receipts_pruned: Instant::now(),
         early: Default::default(),
@@ -1587,10 +1588,78 @@ struct EditGenerations {
     applied: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct FileSendOptions {
     documents: bool,
     view_once: bool,
+    /// Who is told how the send goes, for a `SendUpload`.
+    caller: Option<String>,
+    /// Replace the name and type taken from the path.
+    name: Option<String>,
+    mime: Option<String>,
+}
+
+/// Why a file's task ended without a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileSendKind {
+    Unreadable,
+    Upload,
+    Cancelled,
+    Other,
+}
+
+struct FileSendError {
+    kind: FileSendKind,
+    /// Holds no path.
+    message: String,
+}
+
+impl FileSendError {
+    fn cancelled() -> Self {
+        Self {
+            kind: FileSendKind::Cancelled,
+            message: UPLOAD_CANCELLED.to_owned(),
+        }
+    }
+}
+
+impl From<String> for FileSendError {
+    fn from(message: String) -> Self {
+        Self {
+            kind: FileSendKind::Other,
+            message,
+        }
+    }
+}
+
+impl From<UploadError> for FileSendError {
+    fn from(error: UploadError) -> Self {
+        let (kind, message) = match error {
+            UploadError::Network(message) => (FileSendKind::Upload, message),
+            UploadError::Other(message) => (FileSendKind::Other, message),
+        };
+        Self { kind, message }
+    }
+}
+
+impl std::fmt::Display for FileSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A `SendUpload` whose message is in the archive, but not yet with WhatsApp.
+struct UploadOut {
+    caller: String,
+    chat: ChatId,
+    /// The message's cached copy, which is its alone.
+    file: Option<PathBuf>,
+}
+
+/// Which side an upload failed on.
+enum UploadError {
+    Network(String),
+    Other(String),
 }
 
 /// What a server ack settles.
@@ -1665,6 +1734,9 @@ struct Worker {
     dispatched_queued: Vec<(ChatId, String)>,
     /// Per chat, resolved when the attachment queued last has gone out.
     send_turns: HashMap<ChatId, oneshot::Receiver<()>>,
+    /// Messages of a `SendUpload` that are on their way, by id; `None` for one
+    /// whose caller was told of its end already, at a sign-out.
+    uploads_out: HashMap<String, Option<UploadOut>>,
     /// The group message whose "Message info" is open.
     receipts_watch: Option<(ChatId, String)>,
     /// When receipts that never found their message were last dropped.
@@ -5002,6 +5074,7 @@ impl Worker {
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
         self.message_removals_in_flight.clear();
         self.send_turns.clear();
+        self.cancel_uploads_out();
         // End any call the old account was on before its data is cleared. A runtime left standing
         // would keep running for an account that is gone, hold the next account's calls off, and
         // later write its record into the archive this logout is about to clear.
@@ -7598,6 +7671,7 @@ impl Worker {
             | Command::SendGif { chat, .. }
             | Command::SendLocation { chat, .. }
             | Command::CreatePoll { chat, .. } => Some(chat),
+            Command::SendUpload(request) => Some(&request.chat),
             // A batch goes to every recipient or to none of them.
             Command::Forward { to_chats, .. } => to_chats
                 .iter()
@@ -7635,6 +7709,17 @@ impl Worker {
             } = command
             {
                 self.refuse(chat, quoting, Unsent::Text(text), Refusal::ReadOnly);
+                return;
+            }
+            if let Command::SendUpload(request) = command {
+                // Until the private chats are known no chat can be judged: whoever
+                // asked waits and tries again, as text waits in the outbox.
+                let reason = if self.privacy_ready {
+                    Refusal::ReadOnly
+                } else {
+                    Refusal::Offline
+                };
+                self.upload_refused(request.caller, request.chat, reason);
                 return;
             }
             let error = "This conversation is read-only in ZapFast".to_owned();
@@ -8050,12 +8135,46 @@ impl Worker {
                     FileSendOptions {
                         documents,
                         view_once,
+                        ..FileSendOptions::default()
                     },
                     caption,
                     mentions,
                     quoting,
                 );
             }
+            Command::SendUpload(request) => {
+                let UploadRequest {
+                    caller,
+                    chat,
+                    path,
+                    name,
+                    mime,
+                    document,
+                    view_once,
+                    caption,
+                    mentions,
+                    quoting,
+                } = *request;
+                self.send_files(
+                    chat,
+                    vec![path],
+                    FileSendOptions {
+                        documents: document,
+                        view_once,
+                        caller: Some(caller),
+                        name,
+                        mime,
+                    },
+                    caption,
+                    mentions,
+                    quoting,
+                );
+            }
+            Command::UploadFailed {
+                caller,
+                chat,
+                result,
+            } => self.upload_outcome(caller, chat, result),
             Command::SendImage {
                 chat,
                 width,
@@ -9436,6 +9555,29 @@ impl Worker {
                     }
                     return;
                 }
+                let upload = match self.uploads_out.remove(&id) {
+                    // Its account is gone, and its caller knows.
+                    Some(None) => return,
+                    Some(upload) => upload,
+                    None => None,
+                };
+                let chat = match upload {
+                    // It took a while: the chat may have moved to its phone number.
+                    Some(_) => self.canonical_str(&chat),
+                    None => chat,
+                };
+                let caller = match upload {
+                    Some(upload) if error.is_some() => {
+                        self.upload_not_sent(upload, chat, &id);
+                        return;
+                    }
+                    upload => upload.map(|upload| upload.caller),
+                };
+                if caller.is_some()
+                    && let Some(AwaitingAck::Message(filed)) = self.awaiting_ack.get_mut(&id)
+                {
+                    filed.clone_from(&chat);
+                }
                 let status = match &error {
                     Some(_) => Delivery::Failed,
                     None => Delivery::Sent,
@@ -9453,6 +9595,9 @@ impl Worker {
                 self.advance_outbox(&id);
                 if let Some(error) = error {
                     self.emit(Event::Error(format!("Message not sent: {error}")));
+                }
+                if let Some(caller) = caller {
+                    self.upload_outcome(caller, chat, UploadResult::Sent { id });
                 }
             }
             Command::Downloaded {
@@ -11966,8 +12111,8 @@ impl Worker {
             .any(|(active, message)| message == id && self.canonical_str(active) == canonical)
     }
 
-    /// Persists an accepted deletion and wakes the UI, including for unseen messages.
-    fn delete_message_here(&mut self, chat: &str, id: &str) -> RemovalHere {
+    /// Every id a chat's messages may be filed under.
+    fn chat_aliases(&self, chat: &str) -> Vec<String> {
         let canonical = self.canonical_str(chat);
         let mut aliases = vec![chat.to_owned(), canonical.clone()];
         if let Some(pn) = canonical.strip_suffix("@s.whatsapp.net") {
@@ -11980,6 +12125,12 @@ impl Worker {
         }
         aliases.sort_unstable();
         aliases.dedup();
+        aliases
+    }
+
+    /// Persists an accepted deletion and wakes the UI, including for unseen messages.
+    fn delete_message_here(&mut self, chat: &str, id: &str) -> RemovalHere {
+        let aliases = self.chat_aliases(chat);
         let account = self.me_pn.clone().or_else(|| {
             self.client
                 .as_ref()
@@ -12002,6 +12153,18 @@ impl Worker {
             ));
             return RemovalHere::Failed;
         }
+        let removal = self.drop_message(aliases, id);
+        if matches!(removal, RemovalHere::Failed) {
+            self.emit(Event::Error(
+                "WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local cleanup is saved for restart or reconnect".to_owned(),
+            ));
+        }
+        removal
+    }
+
+    /// Takes a message out of the archive with the files only it used, and
+    /// tells the UI, but for a failure: that is for the caller to put in words.
+    fn drop_message(&mut self, aliases: Vec<String>, id: &str) -> RemovalHere {
         // Whether the info panel listed it, and whether it was already deleted
         // for everyone, read before the row goes.
         let mut listed = false;
@@ -12039,12 +12202,7 @@ impl Worker {
                     RemovalHere::NotFound
                 }
             }
-            Err(_) => {
-                self.emit(Event::Error(
-                    "WhatsApp accepted the deletion, but ZapFast could not remove its copy. Local cleanup is saved for restart or reconnect".to_owned(),
-                ));
-                RemovalHere::Failed
-            }
+            Err(_) => RemovalHere::Failed,
         }
     }
 
@@ -12147,8 +12305,112 @@ impl Worker {
             done,
             generation: self.privacy_generation,
             gate: UploadGate::default(),
+            caller: None,
         };
         (self.send_turns.insert(chat.clone(), next), turn)
+    }
+
+    /// Tells whoever asked for a `SendUpload` how it went.
+    fn upload_outcome(&self, caller: String, chat: ChatId, result: UploadResult) {
+        self.emit(Event::UploadOutcome {
+            caller,
+            chat,
+            result,
+        });
+    }
+
+    fn upload_refused(&self, caller: String, chat: ChatId, reason: Refusal) {
+        let failure = UploadFailure::Refused(reason);
+        self.upload_outcome(caller, chat, UploadResult::Failed(failure));
+    }
+
+    /// Returns refused files to the composer, or tells the caller of a `SendUpload`.
+    fn refuse_files(
+        &self,
+        chat: ChatId,
+        quoting: Option<crate::model::ReplyTarget>,
+        paths: Vec<PathBuf>,
+        options: FileSendOptions,
+        caption: Option<String>,
+        reason: Refusal,
+    ) {
+        if let Some(caller) = options.caller {
+            self.upload_refused(caller, chat, reason);
+            return;
+        }
+        let unsent = Unsent::Files {
+            paths,
+            documents: options.documents,
+            view_once: options.view_once,
+            caption,
+        };
+        self.refuse(chat, quoting, unsent, reason);
+    }
+
+    /// Archives an uploaded attachment. Whoever asked for it learns its id first,
+    /// so its message can take the upload's place when it arrives.
+    fn store_upload_row(
+        &mut self,
+        chat: &ChatId,
+        row: Message,
+        raw: Vec<u8>,
+        caller: Option<String>,
+    ) {
+        if let Some(caller) = caller {
+            let id = row.id.clone();
+            self.upload_outcome(
+                caller.clone(),
+                chat.clone(),
+                UploadResult::Stored { id: id.clone() },
+            );
+            let file = row.content.media().and_then(|media| media.path.clone());
+            let out = UploadOut {
+                caller,
+                chat: chat.clone(),
+                file,
+            };
+            self.uploads_out.insert(id, Some(out));
+        }
+        self.store_message(row, Some(raw), None);
+    }
+
+    /// An uploaded message did not reach WhatsApp. Its caller tries the file
+    /// again, so no failed message is left beside it.
+    fn upload_not_sent(&mut self, upload: UploadOut, chat: ChatId, id: &str) {
+        self.awaiting_ack.remove(id);
+        let result = match self.drop_message(self.chat_aliases(&chat), id) {
+            RemovalHere::Removed { revoked: false } => UploadResult::Failed(UploadFailure::Network),
+            // Deleted while it was on its way: nobody wants it tried again.
+            RemovalHere::Removed { revoked: true } | RemovalHere::NotFound => {
+                if let Some(file) = upload.file {
+                    self.drop_cached_media(&[file]);
+                }
+                UploadResult::Cancelled
+            }
+            // It stays, as a failed message, which can be deleted by hand.
+            RemovalHere::Failed => {
+                let now = crate::util::now();
+                let _ = self.archive.set_status(&chat, id, Delivery::Failed, now);
+                self.emit_message(&chat, id);
+                UploadResult::Failed(UploadFailure::Network)
+            }
+        };
+        self.advance_serial_forward(id);
+        self.advance_outbox(id);
+        self.upload_outcome(upload.caller, chat, result);
+    }
+
+    /// The account is signed out: what was on its way for it is over. Late
+    /// answers to it are passed over.
+    fn cancel_uploads_out(&mut self) {
+        let out: Vec<_> = self
+            .uploads_out
+            .values_mut()
+            .filter_map(Option::take)
+            .collect();
+        for upload in out {
+            self.upload_outcome(upload.caller, upload.chat, UploadResult::Cancelled);
+        }
     }
 
     /// Dispatches selected files with the first attachment carrying the caption and quote.
@@ -12161,16 +12423,7 @@ impl Worker {
         mentions: Vec<String>,
         quoting: Option<crate::model::ReplyTarget>,
     ) {
-        let FileSendOptions {
-            documents,
-            view_once,
-        } = options;
-        let unsent = |paths, caption| Unsent::Files {
-            paths,
-            documents,
-            view_once,
-            caption,
-        };
+        let (documents, view_once) = (options.documents, options.view_once);
         if view_once
             && (documents
                 || paths.len() != 1
@@ -12178,23 +12431,19 @@ impl Worker {
                     .first()
                     .is_some_and(|path| crate::app::Pending::is_view_once_photo_file(path)))
         {
-            self.refuse(
-                chat,
-                quoting,
-                unsent(paths, caption),
-                Refusal::UnsupportedViewOnce,
-            );
+            let reason = Refusal::UnsupportedViewOnce;
+            self.refuse_files(chat, quoting, paths, options, caption, reason);
             return;
         }
         let mut quote = match self.quote_target(&chat, quoting.as_ref()) {
             Ok(quote) => quote,
             Err(reason) => {
-                self.refuse(chat, quoting, unsent(paths, caption), reason);
+                self.refuse_files(chat, quoting, paths, options, caption, reason);
                 return;
             }
         };
         let Some(client) = self.connected_client() else {
-            self.refuse(chat, quoting, unsent(paths, caption), Refusal::Offline);
+            self.refuse_files(chat, quoting, paths, options, caption, Refusal::Offline);
             return;
         };
         let mut mentions = mentions;
@@ -12219,59 +12468,66 @@ impl Worker {
             } else {
                 Vec::new()
             };
-            let (previous, turn) = self.send_turn(&chat);
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let (previous, mut turn) = self.send_turn(&chat);
+            turn.caller = options.caller.clone();
+            let (file_name, mime) =
+                file_meta(&path, options.name.as_deref(), options.mime.as_deref());
             let uploading = Uploading::new(
                 self.events.clone(),
                 self.waker.clone(),
                 turn.gate.clone(),
                 chat.clone(),
-                name,
+                file_name.clone().unwrap_or_default(),
+                turn.caller.clone(),
             );
+            let asked = turn.caller.is_some();
             tokio::spawn(async move {
                 let outcome = async {
-                    let bytes = tokio::fs::read(&path)
-                        .await
-                        .map_err(|error| format!("{}: {error}", path.display()))?;
-                    let mime = mime_guess2::from_path(&path)
-                        .first_or_octet_stream()
-                        .to_string();
-                    let file_name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned());
-                    let mut prepared = if documents {
-                        prepare_document(
-                            &client,
-                            bytes,
-                            &mime,
-                            file_name.as_deref(),
-                            Some(&uploading),
-                        )
-                        .await?
+                    let prepare = async {
+                        let bytes = if asked {
+                            read_upload(&path).await?
+                        } else {
+                            tokio::fs::read(&path)
+                                .await
+                                .map_err(|error| format!("{}: {error}", path.display()))?
+                        };
+                        if documents {
+                            prepare_document(
+                                &client,
+                                bytes,
+                                &mime,
+                                file_name.as_deref(),
+                                Some(&uploading),
+                            )
+                            .await
+                        } else {
+                            prepare_media(
+                                &client,
+                                bytes,
+                                &mime,
+                                file_name.as_deref(),
+                                false,
+                                Some(&uploading),
+                            )
+                            .await
+                        }
+                    };
+                    let mut prepared = if asked {
+                        uploading.watched(UPLOAD_STALL, prepare).await?
                     } else {
-                        prepare_media(
-                            &client,
-                            bytes,
-                            &mime,
-                            file_name.as_deref(),
-                            false,
-                            Some(&uploading),
-                        )
-                        .await?
+                        prepare.await?
                     };
                     if view_once {
                         mark_view_once_photo(&mut prepared)?;
                     }
                     if uploading.cancelled() {
-                        return Err(UPLOAD_CANCELLED.to_owned());
+                        return Err(FileSendError::cancelled());
                     }
                     quoted_outbound(
                         &client, &chat, &me, &dir, prepared, caption, mentions, quote,
                     )
                     .await
+                    .map_err(FileSendError::from)
                 }
                 .await;
                 // Files go out in the order they were picked, whichever was
@@ -12288,6 +12544,14 @@ impl Worker {
                             row: Box::new(row),
                             raw,
                             turn: Some(turn),
+                        });
+                    }
+                    Err(error) if turn.caller.is_some() => {
+                        let result = failed_upload(uploading.cancelled(), error.kind);
+                        let _ = commands.send(Command::UploadFailed {
+                            caller: turn.caller.unwrap_or_default(),
+                            chat,
+                            result,
                         });
                     }
                     // Cancelled on purpose: nothing to tell.
@@ -12353,6 +12617,7 @@ impl Worker {
             turn.gate.clone(),
             chat.clone(),
             String::new(),
+            None,
         );
         tokio::spawn(async move {
             let outcome = async {
@@ -12371,7 +12636,8 @@ impl Worker {
                     false,
                     Some(&uploading),
                 )
-                .await?;
+                .await
+                .map_err(|error| error.to_string())?;
                 if view_once {
                     mark_view_once_photo(&mut prepared)?;
                 }
@@ -12582,8 +12848,9 @@ impl Worker {
                 })
                 .await
                 .map_err(|error| error.to_string())??;
-                let mut prepared =
-                    prepare_media(&client, bytes, "video/mp4", None, true, None).await?;
+                let mut prepared = prepare_media(&client, bytes, "video/mp4", None, true, None)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if let Content::Video { media, .. } = &mut prepared.content {
                     media.width = Some(gif.width);
                     media.height = Some(gif.height);
@@ -12616,35 +12883,64 @@ impl Worker {
     }
 
     /// Archives and sends an uploaded attachment message, then resolves its turn.
-    fn outbound(&mut self, chat: ChatId, row: Message, raw: Vec<u8>, turn: Option<SendTurn>) {
-        let done = match turn {
+    fn outbound(
+        &mut self,
+        mut chat: ChatId,
+        mut row: Message,
+        raw: Vec<u8>,
+        turn: Option<SendTurn>,
+    ) {
+        let (done, caller) = match turn {
             // Staged before a sign-out: the account it was meant for is gone.
             // Dropping `done` lets the next one in line go.
-            Some(turn) if turn.generation != self.privacy_generation => return,
+            Some(turn) if turn.generation != self.privacy_generation => {
+                self.drop_prepared(&row);
+                if let Some(caller) = turn.caller {
+                    self.upload_outcome(caller, chat, UploadResult::Cancelled);
+                }
+                return;
+            }
             // The reader cancelled first, even if this was already queued: the
             // strip has left, so nothing may reach the chat. Past this point
             // a cancel finds the message committed and changes nothing.
             Some(turn) if !turn.gate.commit() => {
-                if let Some(path) = row.content.media().and_then(|media| media.path.clone()) {
-                    self.drop_cached_media(&[path]);
+                self.drop_prepared(&row);
+                if let Some(caller) = turn.caller {
+                    self.upload_outcome(caller, chat, UploadResult::Cancelled);
                 }
                 return;
             }
-            Some(turn) => Some(turn.done),
-            None => None,
+            Some(turn) => (Some(turn.done), turn.caller),
+            None => (None, None),
         };
+        if caller.is_some() {
+            // A long upload: the chat may have moved to its phone number, and
+            // under its old id it would show as a second chat.
+            chat = self.canonical_str(&chat);
+            row.chat.clone_from(&chat);
+        }
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
+            if let Some(caller) = caller {
+                self.drop_prepared(&row);
+                self.upload_refused(caller, chat, Refusal::Offline);
+                return;
+            }
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
             return;
         };
         let Ok(mut message) = wa::Message::decode_from_slice(&raw) else {
+            if let Some(caller) = caller {
+                self.drop_prepared(&row);
+                self.upload_outcome(caller, chat, UploadResult::Failed(UploadFailure::Other));
+                return;
+            }
             self.emit(Event::Error("Could not encode the attachment".to_owned()));
             return;
         };
         let expiration = self.apply_ephemeral(&chat, &mut message);
         let raw = attachment_archive_raw(&message);
         let id = row.id.clone();
-        self.store_message(row, Some(raw), None);
+        self.store_upload_row(&chat, row, raw, caller);
         tokio::spawn(send_outgoing(
             client,
             self.commands.clone(),
@@ -12655,6 +12951,13 @@ impl Worker {
             expiration,
             done,
         ));
+    }
+
+    /// Drops the cached copy of an attachment that will not be sent.
+    fn drop_prepared(&self, row: &Message) {
+        if let Some(path) = row.content.media().and_then(|media| media.path.clone()) {
+            self.drop_cached_media(&[path]);
+        }
     }
 
     fn react(&mut self, chat: ChatId, id: String, emoji: String) {
@@ -14221,7 +14524,23 @@ struct Uploading {
     /// Shared with the window's strip: a cancel stops the upload at its next
     /// read, and `Worker::outbound` settles it against the send.
     gate: UploadGate,
+    pace: Arc<Pace>,
 }
+
+/// Whether an upload still moves.
+#[derive(Default)]
+struct Pace {
+    /// Counts what is handed to the connection.
+    reads: std::sync::atomic::AtomicU64,
+    /// Nobody waits for it any more: its thread stops at its next read.
+    given_up: std::sync::atomic::AtomicBool,
+}
+
+/// How long a `SendUpload` may stand still: no byte leaves, or no answer comes
+/// once all have. The last ones can wait in the phone's own buffer for long.
+const UPLOAD_STALL: Duration = Duration::from_secs(120);
+/// How often it is looked at, and so how soon a cancel shows.
+const UPLOAD_LOOK: Duration = Duration::from_millis(200);
 
 impl Uploading {
     fn new(
@@ -14230,6 +14549,7 @@ impl Uploading {
         gate: UploadGate,
         chat: ChatId,
         name: String,
+        caller: Option<String>,
     ) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14237,6 +14557,7 @@ impl Uploading {
         let mut progress = Progress::new(events, waker, move |percent, seconds_left| {
             Event::UploadProgress {
                 id,
+                caller: caller.clone(),
                 gate: shown.clone(),
                 chat: chat.clone(),
                 name: name.clone(),
@@ -14249,11 +14570,44 @@ impl Uploading {
             id,
             progress: Arc::new(std::sync::Mutex::new(progress)),
             gate,
+            pace: Arc::default(),
         }
     }
 
     fn cancelled(&self) -> bool {
         self.gate.is_cancelled()
+    }
+
+    /// Does `work`, but neither past a cancel nor once it has stood still for
+    /// `stall`. The library waits on the connection without a limit, and looks
+    /// at the gate only when it wants more bytes.
+    async fn watched<T>(
+        &self,
+        stall: Duration,
+        work: impl Future<Output = Result<T, FileSendError>>,
+    ) -> Result<T, FileSendError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        tokio::pin!(work);
+        let mut moved = (self.pace.reads.load(Relaxed), Instant::now());
+        loop {
+            tokio::select! {
+                done = &mut work => return done,
+                () = tokio::time::sleep(UPLOAD_LOOK) => {}
+            }
+            if self.cancelled() {
+                return Err(FileSendError::cancelled());
+            }
+            let reads = self.pace.reads.load(Relaxed);
+            if reads != moved.0 {
+                moved = (reads, Instant::now());
+            } else if moved.1.elapsed() >= stall {
+                self.pace.given_up.store(true, Relaxed);
+                return Err(FileSendError {
+                    kind: FileSendKind::Upload,
+                    message: "The upload stood still".to_owned(),
+                });
+            }
+        }
     }
 }
 
@@ -14274,6 +14628,7 @@ struct Counted {
     data: Arc<Vec<u8>>,
     progress: Arc<std::sync::Mutex<Progress>>,
     gate: UploadGate,
+    pace: Arc<Pace>,
 }
 
 impl whatsapp_rust::wacore::upload::UploadSource for Counted {
@@ -14288,6 +14643,7 @@ impl whatsapp_rust::wacore::upload::UploadSource for Counted {
                 .map_or(self.data.len(), |offset| offset.min(self.data.len())),
             progress: Arc::clone(&self.progress),
             gate: self.gate.clone(),
+            pace: Arc::clone(&self.pace),
         }))
     }
 }
@@ -14297,13 +14653,16 @@ struct CountedReader {
     position: usize,
     progress: Arc<std::sync::Mutex<Progress>>,
     gate: UploadGate,
+    pace: Arc<Pace>,
 }
 
 impl io::Read for CountedReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.gate.is_cancelled() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.gate.is_cancelled() || self.pace.given_up.load(Relaxed) {
             return Err(io::Error::other(UPLOAD_CANCELLED));
         }
+        self.pace.reads.fetch_add(1, Relaxed);
         let rest = &self.data[self.position..];
         let count = rest.len().min(buffer.len());
         buffer[..count].copy_from_slice(&rest[..count]);
@@ -14316,6 +14675,52 @@ impl io::Read for CountedReader {
     }
 }
 
+/// The name a file goes out under and its type: the given ones, else its path's.
+fn file_meta(path: &Path, name: Option<&str>, mime: Option<&str>) -> (Option<String>, String) {
+    let own = || {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    let guess = || {
+        mime_guess2::from_path(path)
+            .first_or_octet_stream()
+            .to_string()
+    };
+    (
+        name.map(str::to_owned).or_else(own),
+        mime.map_or_else(guess, str::to_owned),
+    )
+}
+
+/// Reads the file of a `SendUpload`. The error says nothing of where it is.
+async fn read_upload(path: &Path) -> Result<Vec<u8>, FileSendError> {
+    let unreadable = |message: String| FileSendError {
+        kind: FileSendKind::Unreadable,
+        message,
+    };
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| unreadable(error.kind().to_string()))?;
+    if bytes.is_empty() {
+        return Err(unreadable("The file is empty".to_owned()));
+    }
+    Ok(bytes)
+}
+
+/// How a `SendUpload` whose task failed ended. A cancel decides first: the
+/// library wraps a stopped stream into an error of its own.
+fn failed_upload(cancelled: bool, kind: FileSendKind) -> UploadResult {
+    if cancelled {
+        return UploadResult::Cancelled;
+    }
+    match kind {
+        FileSendKind::Cancelled => UploadResult::Cancelled,
+        FileSendKind::Unreadable => UploadResult::Failed(UploadFailure::Unreadable),
+        FileSendKind::Upload => UploadResult::Failed(UploadFailure::Network),
+        FileSendKind::Other => UploadResult::Failed(UploadFailure::Other),
+    }
+}
+
 /// Why a cancelled upload stopped; it never reaches the reader.
 const UPLOAD_CANCELLED: &str = "Upload cancelled";
 
@@ -14325,15 +14730,15 @@ async fn upload_media(
     bytes: Vec<u8>,
     media_type: MediaType,
     uploading: Option<&Uploading>,
-) -> Result<whatsapp_rust::upload::UploadResponse, String> {
+) -> Result<whatsapp_rust::upload::UploadResponse, UploadError> {
     let Some(uploading) = uploading else {
         return client
             .upload(bytes, media_type, UploadOptions::default())
             .await
-            .map_err(|error| error.to_string());
+            .map_err(|error| UploadError::Network(error.to_string()));
     };
     if uploading.cancelled() {
-        return Err(UPLOAD_CANCELLED.to_owned());
+        return Err(UploadError::Other(UPLOAD_CANCELLED.to_owned()));
     }
     let file_length = bytes.len() as u64;
     let encrypted = tokio::task::spawn_blocking(move || {
@@ -14342,8 +14747,8 @@ async fn upload_media(
         )
     })
     .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| UploadError::Other(error.to_string()))?
+    .map_err(|error| UploadError::Other(error.to_string()))?;
     let info = whatsapp_rust::wacore::upload::EncryptedMediaInfo {
         media_key: encrypted.media_key,
         file_sha256: encrypted.file_sha256,
@@ -14355,11 +14760,12 @@ async fn upload_media(
         data: Arc::new(encrypted.data_to_upload),
         progress: Arc::clone(&uploading.progress),
         gate: uploading.gate.clone(),
+        pace: Arc::clone(&uploading.pace),
     };
     client
         .upload_stream(source, info, media_type)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| UploadError::Network(error.to_string()))
 }
 
 /// Uploads a recording and builds a push-to-talk message with waveform.
@@ -14432,7 +14838,7 @@ async fn prepare_media(
     file_name: Option<&str>,
     gif: bool,
     uploading: Option<&Uploading>,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, FileSendError> {
     let is_picture = matches!(
         mime,
         "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
@@ -14566,7 +14972,7 @@ async fn prepare_document(
     mime: &str,
     file_name: Option<&str>,
     uploading: Option<&Uploading>,
-) -> Result<Prepared, String> {
+) -> Result<Prepared, FileSendError> {
     let size = bytes.len() as u64;
     let mime_owned = mime.to_owned();
     let upload = upload_media(client, bytes.clone(), MediaType::Document, uploading).await?;
@@ -16591,6 +16997,7 @@ mod tests {
             data: Arc::new(b"abcd".to_vec()),
             progress: Arc::new(std::sync::Mutex::new(progress(sender))),
             gate: UploadGate::default(),
+            pace: Arc::default(),
         };
         let mut rest = Vec::new();
         source
@@ -16634,11 +17041,13 @@ mod tests {
             gate.clone(),
             "1@s.whatsapp.net".into(),
             "a.pdf".into(),
+            None,
         );
         let source = Counted {
             data: Arc::new(b"abcd".to_vec()),
             progress: Arc::clone(&uploading.progress),
             gate: uploading.gate.clone(),
+            pace: Arc::default(),
         };
         let mut reader = source.reader_from(0).expect("reader");
         let mut byte = [0];
@@ -21360,6 +21769,7 @@ mod receipt_tests {
             #[cfg(test)]
             dispatched_queued: Vec::new(),
             send_turns: HashMap::new(),
+            uploads_out: HashMap::new(),
             receipts_watch: None,
             receipts_pruned: Instant::now(),
             early: Default::default(),
@@ -28253,6 +28663,445 @@ mod missing_attachment_tests {
 }
 
 #[cfg(test)]
+mod upload_tests {
+    use super::receipt_tests::{PEER, own_message, worker};
+    use super::*;
+
+    const CALLER: &str = "upload-1";
+
+    fn request() -> UploadRequest {
+        UploadRequest {
+            caller: CALLER.into(),
+            chat: PEER.into(),
+            path: "/fixture/photo.jpg".into(),
+            name: None,
+            mime: None,
+            document: false,
+            view_once: false,
+            caption: None,
+            mentions: Vec::new(),
+            quoting: None,
+        }
+    }
+
+    /// The outcomes among `events`, which must hold no refusal or error beside them.
+    fn outcomes(events: &std::sync::mpsc::Receiver<Event>) -> Vec<UploadResult> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::UploadOutcome { caller, result, .. } => {
+                    assert_eq!(caller, CALLER);
+                    Some(result)
+                }
+                Event::SendRefused { .. } | Event::Error(_) => panic!("told twice"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_upload_refused_for_each_reason_reports_one_failure() {
+        let gone = crate::model::ReplyTarget {
+            id: "missing".into(),
+            chat: None,
+        };
+        let cases: [(&str, UploadRequest, Refusal); 6] = [
+            ("offline", request(), Refusal::Offline),
+            ("private chats not known", request(), Refusal::Offline),
+            ("blocked", request(), Refusal::Blocked),
+            (
+                "read-only",
+                UploadRequest {
+                    chat: "1234@broadcast".into(),
+                    ..request()
+                },
+                Refusal::ReadOnly,
+            ),
+            (
+                "quote gone",
+                UploadRequest {
+                    quoting: Some(gone),
+                    ..request()
+                },
+                Refusal::QuoteUnavailable,
+            ),
+            (
+                "view once",
+                UploadRequest {
+                    path: "/fixture/clip.mp4".into(),
+                    view_once: true,
+                    ..request()
+                },
+                Refusal::UnsupportedViewOnce,
+            ),
+        ];
+        for (name, request, reason) in cases {
+            let (mut worker, events, _commands, _wa) = worker();
+            match name {
+                "blocked" => {
+                    let ids = worker.blocklist.ids.get_or_insert_default();
+                    ids.insert(PEER.into());
+                }
+                "private chats not known" => worker.privacy_ready = false,
+                _ => {}
+            }
+            events.try_iter().for_each(drop);
+            worker
+                .handle_command(Command::SendUpload(Box::new(request)))
+                .await;
+            assert_eq!(
+                outcomes(&events),
+                [UploadResult::Failed(UploadFailure::Refused(reason))],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_upload_reports_stored_before_its_row() {
+        let (mut worker, events, _commands, _wa) = worker();
+        events.try_iter().for_each(drop);
+        let mut row = own_message("photo", 100);
+        row.status = Delivery::Pending;
+        worker.store_upload_row(&PEER.into(), row, Vec::new(), Some(CALLER.into()));
+        let events: Vec<_> = events.try_iter().collect();
+        let stored = events.iter().position(|event| {
+            matches!(event, Event::UploadOutcome { caller, result: UploadResult::Stored { id }, .. }
+                if caller == CALLER && id == "photo")
+        });
+        let arrived = events
+            .iter()
+            .position(|event| matches!(event, Event::Messages { .. }));
+        assert!(stored.unwrap() < arrived.unwrap());
+        assert!(matches!(
+            worker.uploads_out.get("photo"),
+            Some(Some(out)) if out.caller == CALLER && out.chat == PEER
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sent_upload_reports_sent_once() {
+        let (mut worker, events, _commands, _wa) = worker();
+        let mut row = own_message("photo", 100);
+        row.status = Delivery::Pending;
+        worker.store_upload_row(&PEER.into(), row, Vec::new(), Some(CALLER.into()));
+        events.try_iter().for_each(drop);
+        for _ in 0..2 {
+            worker
+                .handle_command(Command::Sent {
+                    chat: PEER.into(),
+                    id: "photo".into(),
+                    error: None,
+                })
+                .await;
+        }
+        let sent = UploadResult::Sent { id: "photo".into() };
+        assert_eq!(outcomes(&events), [sent]);
+        let row = worker.archive.message(PEER, "photo").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Sent);
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_message_is_deleted_and_reported_as_network() {
+        let (mut worker, events, _commands, _wa) = worker();
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let cached = cache.join("synthetic-upload.jpg");
+        std::fs::write(&cached, b"jpeg").unwrap();
+        let mut row = own_message("photo", 100);
+        row.status = Delivery::Pending;
+        let mut attachment = media(None, None, None, None);
+        attachment.path = Some(cached.clone());
+        row.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: attachment,
+        };
+        worker.store_upload_row(&PEER.into(), row, Vec::new(), Some(CALLER.into()));
+        events.try_iter().for_each(drop);
+        worker
+            .handle_command(Command::Sent {
+                chat: PEER.into(),
+                id: "photo".into(),
+                error: Some("the connection dropped".into()),
+            })
+            .await;
+        assert!(worker.archive.message(PEER, "photo").unwrap().is_none());
+        assert!(!cached.exists());
+        assert!(worker.uploads_out.is_empty());
+        let told: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::MessageDeleted { id, .. } => Some(id),
+                Event::UploadOutcome {
+                    result: UploadResult::Failed(UploadFailure::Network),
+                    ..
+                } => Some("failed".to_owned()),
+                Event::UploadOutcome { .. } | Event::Error(_) => panic!("told otherwise"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, ["photo", "failed"]);
+    }
+
+    /// Cancelled while its turn waited, or staged before a sign-out.
+    #[test]
+    fn an_upload_cancelled_before_commit_reports_cancelled() {
+        for signed_out in [false, true] {
+            let (mut worker, events, _commands, _wa) = worker();
+            events.try_iter().for_each(drop);
+            let (_, mut turn) = worker.send_turn(&PEER.into());
+            turn.caller = Some(CALLER.into());
+            if signed_out {
+                worker.privacy_generation = worker.privacy_generation.wrapping_add(1);
+            } else {
+                assert!(turn.gate.cancel());
+            }
+            worker.outbound(
+                PEER.into(),
+                own_message("photo", 100),
+                Vec::new(),
+                Some(turn),
+            );
+            assert_eq!(outcomes(&events), [UploadResult::Cancelled]);
+            assert!(worker.archive.message(PEER, "photo").unwrap().is_none());
+        }
+    }
+
+    fn pending(chat: &str) -> Message {
+        let mut row = own_message("photo", 100);
+        row.chat = chat.into();
+        row.status = Delivery::Pending;
+        row
+    }
+
+    fn sent(chat: &str, error: Option<&str>) -> Command {
+        Command::Sent {
+            chat: chat.into(),
+            id: "photo".into(),
+            error: error.map(str::to_owned),
+        }
+    }
+
+    const LID: &str = "167650256810092@lid";
+
+    /// A long upload: by its end the chat has moved to its phone number.
+    #[tokio::test]
+    async fn an_upload_follows_a_chat_that_moved_while_it_ran() {
+        let (mut worker, events, _commands, _wa) = worker();
+        let _directory = message_action_tests::give_client(&mut worker).await;
+        let (_, mut turn) = worker.send_turn(&LID.into());
+        turn.caller = Some(CALLER.into());
+        let (lid, pn) = (user(LID), user(PEER));
+        worker.learn_lid(lid, pn);
+        events.try_iter().for_each(drop);
+        let raw = wa::Message::text("a caption").encode_to_vec();
+        worker.outbound(LID.into(), pending(LID), raw, Some(turn));
+        assert!(worker.archive.message(PEER, "photo").unwrap().is_some());
+        assert!(worker.archive.chat(LID).unwrap().is_none());
+        let stored = UploadResult::Stored { id: "photo".into() };
+        assert_eq!(outcomes(&events), [stored]);
+    }
+
+    /// The same between the archive and WhatsApp's answer, good or bad.
+    #[tokio::test]
+    async fn the_answer_follows_a_chat_that_moved() {
+        for error in [None, Some("the connection dropped")] {
+            let (mut worker, events, _commands, _wa) = worker();
+            worker.store_upload_row(&LID.into(), pending(LID), Vec::new(), Some(CALLER.into()));
+            worker.learn_lid(user(LID), user(PEER));
+            events.try_iter().for_each(drop);
+            worker.handle_command(sent(LID, error)).await;
+            let row = worker.archive.message(PEER, "photo").unwrap();
+            assert_eq!(
+                row.map(|row| row.status),
+                error.is_none().then_some(Delivery::Sent)
+            );
+            let expected = match error {
+                None => UploadResult::Sent { id: "photo".into() },
+                Some(_) => UploadResult::Failed(UploadFailure::Network),
+            };
+            assert_eq!(outcomes(&events), [expected]);
+        }
+    }
+
+    /// Deleted by hand while it was on its way, here or for everyone.
+    #[tokio::test]
+    async fn a_deleted_upload_that_fails_is_not_offered_again() {
+        for for_everyone in [false, true] {
+            let (mut worker, events, _commands, _wa) = worker();
+            let cache = worker.dirs.media_cache_dir();
+            std::fs::create_dir_all(&cache).unwrap();
+            let cached = cache.join("synthetic-upload.jpg");
+            std::fs::write(&cached, b"jpeg").unwrap();
+            let mut row = pending(PEER);
+            let mut attachment = media(None, None, None, None);
+            attachment.path = Some(cached.clone());
+            row.content = Content::Image {
+                motion: None,
+                caption: None,
+                media: attachment,
+            };
+            worker.store_upload_row(&PEER.into(), row, Vec::new(), Some(CALLER.into()));
+            if for_everyone {
+                let revoked = Content::Revoked;
+                let changed = worker.archive.set_content(PEER, "photo", &revoked, false);
+                assert!(changed.unwrap());
+            } else {
+                let aliases = [PEER.to_owned()];
+                let found = worker.archive.delete_message_aliases(&aliases, "photo");
+                assert!(found.unwrap());
+            }
+            events.try_iter().for_each(drop);
+            worker.handle_command(sent(PEER, Some("no"))).await;
+            assert_eq!(outcomes(&events), [UploadResult::Cancelled]);
+            assert!(worker.archive.message(PEER, "photo").unwrap().is_none());
+            assert!(!cached.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_ends_what_is_on_its_way_once() {
+        let (mut worker, events, _commands, _wa) = worker();
+        worker.store_upload_row(&PEER.into(), pending(PEER), Vec::new(), Some(CALLER.into()));
+        events.try_iter().for_each(drop);
+        worker.on_logged_out().await;
+        let told = |events: &std::sync::mpsc::Receiver<Event>| {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::UploadOutcome { result, .. } => Some(result),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(told(&events), [UploadResult::Cancelled]);
+        for error in [Some("signed out"), None] {
+            worker.handle_command(sent(PEER, error)).await;
+            assert!(outcomes(&events).is_empty());
+            worker.uploads_out.insert("photo".into(), None);
+        }
+    }
+
+    fn uploading() -> (Uploading, std::sync::mpsc::Receiver<Event>) {
+        let (sender, events) = std::sync::mpsc::channel();
+        let uploading = Uploading::new(
+            sender,
+            Waker::default(),
+            UploadGate::default(),
+            PEER.into(),
+            String::new(),
+            Some(CALLER.into()),
+        );
+        (uploading, events)
+    }
+
+    /// The media host takes the bytes and never answers, or stops taking them.
+    #[tokio::test]
+    async fn an_upload_that_stands_still_ends() {
+        use std::io::Read;
+        use whatsapp_rust::wacore::upload::UploadSource;
+        let (uploading, _events) = uploading();
+        let source = Counted {
+            data: Arc::new(b"abcd".to_vec()),
+            progress: Arc::clone(&uploading.progress),
+            gate: uploading.gate.clone(),
+            pace: Arc::clone(&uploading.pace),
+        };
+        let mut reader = source.reader_from(0).expect("reader");
+        let mut byte = [0];
+        // As long as something leaves, it may take its time.
+        let slow = async {
+            for _ in 0..4 {
+                tokio::time::sleep(UPLOAD_LOOK).await;
+                reader.read_exact(&mut byte).expect("still wanted");
+            }
+            Ok(())
+        };
+        let limit = UPLOAD_LOOK * 3;
+        assert!(uploading.watched(limit, slow).await.is_ok());
+        let still = std::future::pending::<Result<(), _>>();
+        let error = uploading.watched(limit, still).await.unwrap_err();
+        assert_eq!(error.kind, FileSendKind::Upload);
+        let mut reader = source.reader_from(0).expect("reader");
+        assert!(reader.read(&mut byte).is_err(), "nobody waits for it");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_does_not_wait_for_the_connection() {
+        let (uploading, _events) = uploading();
+        let gate = uploading.gate.clone();
+        let work = async {
+            assert!(gate.cancel());
+            std::future::pending::<Result<(), _>>().await
+        };
+        let error = uploading.watched(UPLOAD_STALL, work).await.unwrap_err();
+        assert_eq!(error.kind, FileSendKind::Cancelled);
+    }
+
+    fn user(id: &str) -> &str {
+        id.split_once('@').unwrap().0
+    }
+
+    /// The link went while the file was uploading.
+    #[test]
+    fn an_upload_ready_without_a_link_reports_offline() {
+        let (mut worker, events, _commands, _wa) = worker();
+        events.try_iter().for_each(drop);
+        let (_, mut turn) = worker.send_turn(&PEER.into());
+        turn.caller = Some(CALLER.into());
+        worker.outbound(
+            PEER.into(),
+            own_message("photo", 100),
+            Vec::new(),
+            Some(turn),
+        );
+        let offline = UploadFailure::Refused(Refusal::Offline);
+        assert_eq!(outcomes(&events), [UploadResult::Failed(offline)]);
+    }
+
+    #[test]
+    fn a_cancel_wins_over_the_upload_error() {
+        use FileSendKind::{Cancelled, Other, Unreadable, Upload};
+        for kind in [Unreadable, Upload, Cancelled, Other] {
+            assert_eq!(failed_upload(true, kind), UploadResult::Cancelled);
+        }
+        for (kind, failure) in [
+            (Unreadable, UploadFailure::Unreadable),
+            (Upload, UploadFailure::Network),
+            (Other, UploadFailure::Other),
+        ] {
+            assert_eq!(failed_upload(false, kind), UploadResult::Failed(failure));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_upload_holds_no_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = directory.path().join("empty-secret.jpg");
+        std::fs::write(&empty, b"").unwrap();
+        for path in [directory.path().join("missing-secret.jpg"), empty] {
+            let error = read_upload(&path).await.unwrap_err();
+            assert_eq!(error.kind, FileSendKind::Unreadable);
+            assert!(!error.message.contains("secret"), "{}", error.message);
+            assert!(!error.message.contains('/'), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn an_upload_uses_the_given_name_and_type() {
+        let path = Path::new("/fixture/ready.jpg");
+        let (name, mime) = file_meta(path, None, None);
+        assert_eq!((name.as_deref(), &*mime), (Some("ready.jpg"), "image/jpeg"));
+        let (name, mime) = file_meta(path, Some("Plan.pdf"), Some("application/pdf"));
+        assert_eq!(
+            (name.as_deref(), &*mime),
+            (Some("Plan.pdf"), "application/pdf")
+        );
+    }
+}
+
+#[cfg(test)]
 mod send_order_tests {
     use super::*;
     use tokio::sync::oneshot::error::TryRecvError;
@@ -29424,7 +30273,7 @@ mod message_action_tests {
     }
 
     /// Built but never run: it makes message ids, and nothing is connected.
-    async fn give_client(worker: &mut Worker) -> tempfile::TempDir {
+    pub(super) async fn give_client(worker: &mut Worker) -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         let store = whatsapp_rust::store::SqliteStore::open(
             directory.path().join("session.db").to_str().unwrap(),
