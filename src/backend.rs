@@ -158,7 +158,8 @@ pub struct SendTurn {
     pub generation: u64,
     /// Settles this attachment's send against the reader's cancel.
     pub gate: crate::model::UploadGate,
-    /// Who is told how the send ends, for one asked for with `SendUpload`.
+    /// Who is told how the send ends, for one asked for with `SendUpload`, or
+    /// with `SendVoice` and a caller.
     pub caller: Option<String>,
 }
 
@@ -181,7 +182,7 @@ pub struct UploadRequest {
     pub quoting: Option<crate::model::ReplyTarget>,
 }
 
-/// How a `SendUpload` goes. `Stored` comes at most once and before the end;
+/// How a `SendUpload`, or a `SendVoice` with a caller, goes. `Stored` comes at most once and before the end;
 /// exactly one of the others ends it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UploadResult {
@@ -566,7 +567,8 @@ pub enum Command {
     /// Sends one file and tells `UploadRequest::caller` how it went, with no
     /// `Event::SendRefused` or `Event::Error` of its own.
     SendUpload(Box<UploadRequest>),
-    /// Internal: a `SendUpload` ended before its message was made.
+    /// Internal: a `SendUpload`, or a `SendVoice` with a caller, ended before
+    /// its message was made.
     UploadFailed {
         caller: String,
         chat: ChatId,
@@ -611,6 +613,9 @@ pub enum Command {
         chat: ChatId,
         samples: Vec<f32>,
         quoting: Option<crate::model::ReplyTarget>,
+        /// Who is told how it goes, by [`Event::UploadOutcome`] alone, as for
+        /// a [`Command::SendUpload`]; `None` for the window's own recordings.
+        caller: Option<String>,
     },
     /// Places a 1:1 call, or starts a call in a group for a group chat, offering video from the
     /// first frame when asked.
@@ -1606,7 +1611,7 @@ pub enum Event {
     /// at 0, comes before it is prepared.
     UploadProgress {
         id: u64,
-        /// Who asked for it, for a `SendUpload`.
+        /// Who asked for it, for a `SendUpload` or a `SendVoice` with a caller.
         caller: Option<String>,
         gate: crate::model::UploadGate,
         chat: ChatId,
@@ -1618,7 +1623,7 @@ pub enum Event {
     UploadEnded {
         id: u64,
     },
-    /// How the `SendUpload` of `caller` went.
+    /// How the `SendUpload` or `SendVoice` of `caller` went.
     UploadOutcome {
         caller: String,
         chat: ChatId,
