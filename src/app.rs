@@ -11420,6 +11420,7 @@ impl App {
                     chat,
                     samples,
                     quoting,
+                    caller: None,
                 });
                 self.follow_outgoing();
             }
@@ -11449,6 +11450,7 @@ impl App {
                     chat,
                     samples,
                     quoting,
+                    caller: None,
                 });
                 self.follow_sent_chat();
             }
@@ -22856,7 +22858,7 @@ mod tests {
         app.apply(Action::SendRecording, &ctx);
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::SendVoice { chat: sent, samples, quoting: None })
+            Ok(Command::SendVoice { chat: sent, samples, quoting: None, .. })
                 if sent == chat && samples == clip
         ));
         assert!(app.unsent_voice.is_none());

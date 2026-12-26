@@ -188,8 +188,17 @@ impl Worker {
             ),
             Command::SendVoice {
                 chat,
+                caller: Some(caller),
+                ..
+            } => {
+                self.upload_refused(caller, chat, Refusal::Blocked);
+                return;
+            }
+            Command::SendVoice {
+                chat,
                 samples,
                 quoting,
+                caller: None,
             } => (chat, quoting, Unsent::Voice(samples)),
             Command::SendSticker { chat, quoting, .. }
             | Command::StickerMade {

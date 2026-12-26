@@ -7711,7 +7711,12 @@ impl Worker {
                 self.refuse(chat, quoting, Unsent::Text(text), Refusal::ReadOnly);
                 return;
             }
-            if let Command::SendUpload(request) = command {
+            let asked = match &command {
+                Command::SendUpload(request) => Some(&request.caller),
+                Command::SendVoice { caller, .. } => caller.as_ref(),
+                _ => None,
+            };
+            if let Some(caller) = asked {
                 // Until the private chats are known no chat can be judged: whoever
                 // asked waits and tries again, as text waits in the outbox.
                 let reason = if self.privacy_ready {
@@ -7719,7 +7724,7 @@ impl Worker {
                 } else {
                     Refusal::Offline
                 };
-                self.upload_refused(request.caller, request.chat, reason);
+                self.upload_refused(caller.clone(), chat.clone(), reason);
                 return;
             }
             let error = "This conversation is read-only in ZapFast".to_owned();
@@ -8858,7 +8863,8 @@ impl Worker {
                 chat,
                 samples,
                 quoting,
-            } => self.send_voice(chat, samples, quoting),
+                caller,
+            } => self.send_voice(chat, samples, quoting, caller),
             Command::MarkPlayed {
                 chat,
                 message,
@@ -12677,30 +12683,66 @@ impl Worker {
         });
     }
 
-    /// Encodes and sends an OGG/Opus voice message with optional quote.
+    /// Returns a refused recording to the composer, or tells whoever asked for it.
+    fn refuse_voice(
+        &self,
+        chat: ChatId,
+        quoting: Option<crate::model::ReplyTarget>,
+        samples: Vec<f32>,
+        caller: Option<String>,
+        reason: Refusal,
+    ) {
+        match caller {
+            Some(caller) => self.upload_refused(caller, chat, reason),
+            None => self.refuse(chat, quoting, Unsent::Voice(samples), reason),
+        }
+    }
+
+    /// Encodes and sends an OGG/Opus voice message with optional quote. For a
+    /// `caller` it takes its place in the chat's line and is watched like a
+    /// `SendUpload`: a sign-out or a dead connection ends it.
     fn send_voice(
         &mut self,
         chat: ChatId,
         samples: Vec<f32>,
         quoting: Option<crate::model::ReplyTarget>,
+        caller: Option<String>,
     ) {
         let (context, shown) = match self.quote_target(&chat, quoting.as_ref()) {
             Ok(Some((context, shown))) => (Some(Box::new(context)), Some(shown)),
             Ok(None) => (None, None),
             Err(reason) => {
-                self.refuse(chat, quoting, Unsent::Voice(samples), reason);
+                self.refuse_voice(chat, quoting, samples, caller, reason);
                 return;
             }
         };
         let Some(client) = self.connected_client() else {
-            self.refuse(chat, quoting, Unsent::Voice(samples), Refusal::Offline);
+            self.refuse_voice(chat, quoting, samples, caller, Refusal::Offline);
             return;
         };
         let commands = self.commands.clone();
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
+        let mut line = None;
+        if let Some(caller) = caller {
+            let (previous, mut turn) = self.send_turn(&chat);
+            turn.caller = Some(caller.clone());
+            let uploading = Uploading::new(
+                self.events.clone(),
+                self.waker.clone(),
+                turn.gate.clone(),
+                chat.clone(),
+                String::new(),
+                Some(caller),
+            );
+            line = Some((previous, turn, uploading));
+        }
         tokio::spawn(async move {
+            let uploading = line.as_ref().map(|(_, _, uploading)| uploading);
             let outcome = async {
+                if uploading.is_some() {
+                    check_samples(&samples)?;
+                }
                 let (bytes, seconds, waveform) = tokio::task::spawn_blocking(move || {
                     let mut samples = samples;
                     crate::voice::normalize(&mut samples);
@@ -12712,26 +12754,44 @@ impl Worker {
                 })
                 .await
                 .map_err(|error| error.to_string())??;
-                let prepared = prepare_voice(&client, bytes, seconds, waveform, context).await?;
-                file_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new()).await
+                let prepare = async {
+                    prepare_voice(&client, bytes, seconds, waveform, context, uploading)
+                        .await
+                        .map_err(FileSendError::from)
+                };
+                let prepared = match uploading {
+                    Some(uploading) => uploading.watched(UPLOAD_STALL, prepare).await?,
+                    None => prepare.await?,
+                };
+                file_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new())
+                    .await
+                    .map_err(FileSendError::from)
             }
             .await;
+            let cancelled = uploading.is_some_and(Uploading::cancelled);
+            let mut turn = None;
+            if let Some((previous, own, _uploading)) = line {
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                turn = Some(own);
+            }
             match outcome {
                 Ok((mut row, raw)) => {
                     row.quoted = shown;
+                    if turn.is_some() {
+                        // Stamped now, after the one before it, so it sorts after it.
+                        row.timestamp = crate::util::now();
+                    }
                     let _ = commands.send(Command::Outbound {
                         chat,
                         row: Box::new(row),
                         raw,
-                        turn: None,
+                        turn,
                     });
                 }
                 Err(error) => {
-                    let _ = commands.send(Command::Sent {
-                        chat,
-                        id: String::new(),
-                        error: Some(format!("Could not send the voice message: {error}")),
-                    });
+                    let _ = commands.send(voice_failed(chat, turn, cancelled, &error));
                 }
             }
         });
@@ -14768,6 +14828,40 @@ async fn upload_media(
         .map_err(|error| UploadError::Network(error.to_string()))
 }
 
+/// A recording someone asks for may be anything: silence without an end, or
+/// numbers no sound has, which would be sent as noise.
+fn check_samples(samples: &[f32]) -> Result<(), FileSendError> {
+    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(FileSendError {
+            kind: FileSendKind::Unreadable,
+            message: "The recording is empty or broken".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// How a voice message that did not get ready is told: to its caller, or in
+/// words to the window.
+fn voice_failed(
+    chat: ChatId,
+    turn: Option<SendTurn>,
+    cancelled: bool,
+    error: &FileSendError,
+) -> Command {
+    match turn.and_then(|turn| turn.caller) {
+        Some(caller) => Command::UploadFailed {
+            caller,
+            chat,
+            result: failed_upload(cancelled, error.kind),
+        },
+        None => Command::Sent {
+            chat,
+            id: String::new(),
+            error: Some(format!("Could not send the voice message: {error}")),
+        },
+    }
+}
+
 /// Uploads a recording and builds a push-to-talk message with waveform.
 async fn prepare_voice(
     client: &Client,
@@ -14775,13 +14869,11 @@ async fn prepare_voice(
     seconds: u32,
     waveform: Vec<u8>,
     context: Option<Box<wa::ContextInfo>>,
-) -> Result<Prepared, String> {
+    uploading: Option<&Uploading>,
+) -> Result<Prepared, UploadError> {
     let mime = "audio/ogg; codecs=opus".to_owned();
     let size = bytes.len() as u64;
-    let upload = client
-        .upload(bytes.clone(), MediaType::Audio, UploadOptions::default())
-        .await
-        .map_err(|error| error.to_string())?;
+    let upload = upload_media(client, bytes.clone(), MediaType::Audio, uploading).await?;
     let message = audio_message(upload, {
         let mut options = AudioOptions::default()
             .with_mimetype(mime.clone())
@@ -26136,6 +26228,7 @@ mod receipt_tests {
                     chat: PEER.into(),
                     samples: vec![0.25; 8],
                     quoting: quoting.clone(),
+                    caller: None,
                 },
                 Unsent::Voice(vec![0.25; 8]),
             ),
@@ -28754,6 +28847,159 @@ mod upload_tests {
                 [UploadResult::Failed(UploadFailure::Refused(reason))],
                 "{name}"
             );
+        }
+    }
+
+    fn voice(chat: &str, caller: Option<&str>, quoting: Option<&str>) -> Command {
+        Command::SendVoice {
+            chat: chat.into(),
+            samples: vec![0.25; 8],
+            quoting: quoting.map(|id| crate::model::ReplyTarget {
+                id: id.into(),
+                chat: None,
+            }),
+            caller: caller.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_voice_send_refused_for_each_reason_reports_one_failure() {
+        for (name, chat, quoting, reason) in [
+            ("offline", PEER, None, Refusal::Offline),
+            ("private chats not known", PEER, None, Refusal::Offline),
+            ("blocked", PEER, None, Refusal::Blocked),
+            ("read-only", "1234@broadcast", None, Refusal::ReadOnly),
+            (
+                "quote gone",
+                PEER,
+                Some("missing"),
+                Refusal::QuoteUnavailable,
+            ),
+        ] {
+            let (mut worker, events, _commands, _wa) = worker();
+            match name {
+                "blocked" => {
+                    let ids = worker.blocklist.ids.get_or_insert_default();
+                    ids.insert(PEER.into());
+                }
+                "private chats not known" => worker.privacy_ready = false,
+                _ => {}
+            }
+            events.try_iter().for_each(drop);
+            worker
+                .handle_command(voice(chat, Some(CALLER), quoting))
+                .await;
+            assert_eq!(
+                outcomes(&events),
+                [UploadResult::Failed(UploadFailure::Refused(reason))],
+                "{name}"
+            );
+        }
+    }
+
+    /// The window's own recording comes back to its composer, as before.
+    #[tokio::test]
+    async fn voice_sends_without_a_caller_are_unchanged() {
+        let (mut worker, events, _commands, _wa) = worker();
+        events.try_iter().for_each(drop);
+        worker.handle_command(voice(PEER, None, None)).await;
+        worker
+            .handle_command(voice("1234@broadcast", None, None))
+            .await;
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::SendRefused { unsent: Unsent::Voice(samples), reason: Refusal::Offline, .. }
+                if samples.len() == 8
+        )));
+        assert!(events.iter().any(|event| matches!(event, Event::Error(_))));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::UploadOutcome { .. }))
+        );
+    }
+
+    #[test]
+    fn a_voice_error_is_told_to_whoever_asked() {
+        let (mut worker, _events, _commands, _wa) = worker();
+        for samples in [vec![], vec![0.0, f32::NAN], vec![f32::INFINITY, 0.0]] {
+            let error = check_samples(&samples).unwrap_err();
+            assert_eq!(error.kind, FileSendKind::Unreadable);
+        }
+        assert!(check_samples(&[0.0, -1.0]).is_ok());
+        let network = || FileSendError::from(UploadError::Network("gone".into()));
+        for (error, cancelled, expected) in [
+            (
+                network(),
+                false,
+                UploadResult::Failed(UploadFailure::Network),
+            ),
+            (network(), true, UploadResult::Cancelled),
+            (
+                FileSendError::from("no encoder".to_owned()),
+                false,
+                UploadResult::Failed(UploadFailure::Other),
+            ),
+        ] {
+            let (_, mut turn) = worker.send_turn(&PEER.into());
+            turn.caller = Some(CALLER.into());
+            let told = voice_failed(PEER.into(), Some(turn), cancelled, &error);
+            assert!(matches!(
+                told,
+                Command::UploadFailed { caller, result, .. }
+                    if caller == CALLER && result == expected
+            ));
+        }
+        let told = voice_failed(PEER.into(), None, false, &network());
+        assert!(matches!(
+            told,
+            Command::Sent { id, error: Some(words), .. }
+                if id.is_empty() && words == "Could not send the voice message: gone"
+        ));
+    }
+
+    /// Ready after a sign-out, it must not go to the account linked next.
+    #[tokio::test]
+    async fn a_voice_note_is_stored_as_one_and_not_after_a_sign_out() {
+        for signed_out in [false, true] {
+            let (mut worker, events, _commands, _wa) = worker();
+            let _directory = message_action_tests::give_client(&mut worker).await;
+            let (_, mut turn) = worker.send_turn(&PEER.into());
+            turn.caller = Some(CALLER.into());
+            if signed_out {
+                worker.privacy_generation = worker.privacy_generation.wrapping_add(1);
+            }
+            events.try_iter().for_each(drop);
+            let mut row = pending(PEER);
+            row.content = Content::Audio {
+                media: media(
+                    Some(&"audio/ogg; codecs=opus".to_owned()),
+                    Some(9),
+                    None,
+                    None,
+                ),
+                seconds: Some(3),
+                voice_note: true,
+                waveform: vec![7; 64],
+            };
+            let raw = wa::Message::text("voice").encode_to_vec();
+            worker.outbound(PEER.into(), row, raw, Some(turn));
+            let stored = worker.archive.message(PEER, "photo").unwrap();
+            if signed_out {
+                assert_eq!(outcomes(&events), [UploadResult::Cancelled]);
+                assert!(stored.is_none());
+                continue;
+            }
+            assert_eq!(
+                outcomes(&events),
+                [UploadResult::Stored { id: "photo".into() }]
+            );
+            assert!(matches!(
+                stored.unwrap().content,
+                Content::Audio { voice_note: true, seconds: Some(3), waveform, .. }
+                    if waveform.len() == 64
+            ));
         }
     }
 

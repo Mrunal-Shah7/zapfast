@@ -611,6 +611,9 @@ pub enum Command {
         chat: ChatId,
         samples: Vec<f32>,
         quoting: Option<crate::model::ReplyTarget>,
+        /// Who is told how it goes, by [`Event::UploadOutcome`] alone, as for
+        /// a [`Command::SendUpload`]; `None` for the window's own recordings.
+        caller: Option<String>,
     },
     /// Places a 1:1 call, or starts a call in a group for a group chat, offering video from the
     /// first frame when asked.
