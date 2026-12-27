@@ -1220,6 +1220,7 @@ pub async fn run(
         awaiting_ack: HashMap::new(),
         unconfirmed: HashMap::new(),
         link_drops: 0,
+        watched: 0,
         outbox_sending: None,
         #[cfg(test)]
         link_up_for_tests: None,
@@ -1749,6 +1750,8 @@ struct Worker {
     unconfirmed: HashMap<String, outbox::Unconfirmed>,
     /// How often the link has dropped.
     link_drops: u64,
+    /// How many messages have been watched, which is their order.
+    watched: u64,
     /// The queued message in flight; the next waits for its `Command::Sent`.
     outbox_sending: Option<(ChatId, String)>,
     /// Tests: whether the link counts as up, and what the drain sent.
@@ -22090,6 +22093,7 @@ mod receipt_tests {
             awaiting_ack: HashMap::new(),
             unconfirmed: HashMap::new(),
             link_drops: 0,
+            watched: 0,
             outbox_sending: None,
             #[cfg(test)]
             link_up_for_tests: None,

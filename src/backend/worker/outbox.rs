@@ -15,6 +15,8 @@ const ANSWER_WAIT: i64 = 5 * 60;
 /// have taken it along, though it was written without an error.
 pub(super) struct Unconfirmed {
     chat: ChatId,
+    /// Its place among them: a second holds more than one.
+    order: u64,
     /// `link_drops` when it was handed to the link.
     link: u64,
     /// When it had been written.
@@ -23,8 +25,10 @@ pub(super) struct Unconfirmed {
 
 impl Worker {
     pub(super) fn watch_for_answer(&mut self, chat: &str, id: &str) {
+        self.watched += 1;
         let watched = Unconfirmed {
             chat: chat.to_owned(),
+            order: self.watched,
             link: self.link_drops,
             written: None,
         };
@@ -54,10 +58,11 @@ impl Worker {
         if matches!(self.status, LinkStatus::LoggedOut) {
             return;
         }
-        let mut lost: Vec<(i64, String)> = self
+        let mut lost: Vec<(u64, String)> = self
             .unconfirmed
             .iter()
-            .filter_map(|(id, watched)| watched.written.map(|at| (at, id.clone())))
+            .filter(|(_, watched)| watched.written.is_some())
+            .map(|(id, watched)| (watched.order, id.clone()))
             .collect();
         lost.sort();
         self.send_again(lost.into_iter().map(|(_, id)| id).collect());
@@ -515,16 +520,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_without_an_answer_is_sent_again_with_its_id() {
-        let (mut worker, ids) = written(&["one", "two", "three"]).await;
+        let (mut worker, ids) = written(&["one", "two", "three", "four", "five", "six"]).await;
         worker.server_ack(&ack(&ids[0]));
         drop_link(&mut worker);
         assert_eq!(status(&worker, &ids[0]), Delivery::Sent);
         assert_eq!(status(&worker, &ids[1]), Delivery::Pending);
         // Written offline, it comes after those that were sent before it.
-        worker.handle_command(text(PEER, "four")).await;
+        worker.handle_command(text(PEER, "seven")).await;
         let waiting: Vec<_> = queued(&worker).into_iter().map(|(_, id)| id).collect();
-        assert_eq!(waiting[..2], ids[1..]);
-        assert_eq!(waiting.len(), 3);
+        assert_eq!(waiting[..5], ids[1..]);
+        assert_eq!(waiting.len(), 6);
 
         worker.link_up_for_tests = Some(true);
         worker.status = LinkStatus::Connected;
