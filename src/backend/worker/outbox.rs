@@ -8,7 +8,102 @@
 
 use super::*;
 
+/// A message that had no answer this long after it was written gets none: the link was up.
+const ANSWER_WAIT: i64 = 5 * 60;
+
+/// A message of ours on its way: until WhatsApp's server answers for it, a link that drops may
+/// have taken it along, though it was written without an error.
+pub(super) struct Unconfirmed {
+    chat: ChatId,
+    /// `link_drops` when it was handed to the link.
+    link: u64,
+    /// When it had been written.
+    written: Option<i64>,
+}
+
 impl Worker {
+    pub(super) fn watch_for_answer(&mut self, chat: &str, id: &str) {
+        let watched = Unconfirmed {
+            chat: chat.to_owned(),
+            link: self.link_drops,
+            written: None,
+        };
+        self.unconfirmed.insert(id.to_owned(), watched);
+    }
+
+    /// The link took the message, or refused it. A link that dropped meanwhile may have taken it
+    /// for nothing.
+    pub(super) fn written(&mut self, id: &str, taken: bool) {
+        if !taken {
+            self.unconfirmed.remove(id);
+            return;
+        }
+        let Some(watched) = self.unconfirmed.get_mut(id) else {
+            return;
+        };
+        watched.written = Some(crate::util::now());
+        if watched.link != self.link_drops {
+            self.send_again(vec![id.to_owned()]);
+        }
+    }
+
+    /// The link is gone: what was written to it without an answer waits for the next one. It
+    /// keeps its id, so one that did arrive is not shown twice.
+    pub(super) fn link_dropped(&mut self) {
+        self.link_drops += 1;
+        if matches!(self.status, LinkStatus::LoggedOut) {
+            return;
+        }
+        let mut lost: Vec<(i64, String)> = self
+            .unconfirmed
+            .iter()
+            .filter_map(|(id, watched)| watched.written.map(|at| (at, id.clone())))
+            .collect();
+        lost.sort();
+        self.send_again(lost.into_iter().map(|(_, id)| id).collect());
+    }
+
+    /// Puts `ids`, oldest first, back before everything that waits.
+    fn send_again(&mut self, ids: Vec<String>) {
+        let now = crate::util::now();
+        let mut moved = 0;
+        for id in ids.into_iter().rev() {
+            let Some(watched) = self.unconfirmed.remove(&id) else {
+                continue;
+            };
+            if watched.written.is_none_or(|at| now - at > ANSWER_WAIT) {
+                continue;
+            }
+            let chat = self.canonical_str(&watched.chat);
+            // A receipt, a deletion or an unknown raw form: there is nothing to send again.
+            let sent = self.archive.message(&chat, &id).ok().flatten();
+            if sent.is_none_or(|message| message.status != Delivery::Sent) {
+                continue;
+            }
+            let Some(mut message) = self
+                .archive
+                .raw(&chat, &id)
+                .ok()
+                .flatten()
+                .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+            else {
+                continue;
+            };
+            let expiration = self.apply_ephemeral(&chat, &mut message);
+            if let Err(error) = self.archive.requeue_outgoing(&chat, &id, expiration, now) {
+                log::warn!("could not queue a message again: {error}");
+                continue;
+            }
+            self.emit_message(&chat, &id);
+            self.emit_chat(&chat);
+            moved += 1;
+        }
+        if moved > 0 {
+            log::info!("outbox: {moved} without an answer when the link dropped, to be sent again");
+            self.emit_outbox();
+        }
+    }
+
     /// Whether a text written now has to wait in the outbox: there is no
     /// connection, the private chats are not known yet, or older messages
     /// still wait (a new one never overtakes them).
@@ -104,6 +199,7 @@ impl Worker {
             // local stamp once WhatsApp accepts the message.
             self.awaiting_ack
                 .insert(id.clone(), AwaitingAck::Message(chat.clone()));
+            self.watch_for_answer(&chat, &id);
             self.outbox_sending = Some((chat.clone(), id.clone()));
             self.dispatch_queued(chat, jid, id, message, row.expiration);
             return;
@@ -375,5 +471,106 @@ mod tests {
         worker.link_up_for_tests = Some(true);
         worker.drain_outbox();
         assert_eq!(worker.dispatched_queued.len(), 1);
+    }
+    fn ack(id: &str) -> wa_events::ServerAck {
+        wa_events::ServerAck::builder()
+            .id(id.to_owned())
+            .class("message".to_owned())
+            .build()
+    }
+
+    fn status(worker: &Worker, id: &str) -> Delivery {
+        worker.archive.message(PEER, id).unwrap().unwrap().status
+    }
+
+    /// A worker with a link, and `bodies` written to it without an error.
+    async fn written(bodies: &[&str]) -> (Worker, Vec<String>) {
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        worker.status = LinkStatus::Connected;
+        worker.link_up_for_tests = Some(true);
+        ready(&mut worker);
+        let mut ids = Vec::new();
+        for body in bodies {
+            worker.handle_command(text(PEER, body)).await;
+            let (chat, id) = worker.dispatched_queued.pop().unwrap();
+            ids.push(id.clone());
+            worker
+                .handle_command(Command::Sent {
+                    chat,
+                    id,
+                    error: None,
+                })
+                .await;
+        }
+        (worker, ids)
+    }
+
+    fn drop_link(worker: &mut Worker) {
+        worker.link_up_for_tests = Some(false);
+        worker.set_status(LinkStatus::Disconnected {
+            reason: "gone".into(),
+        });
+    }
+
+    #[tokio::test]
+    async fn a_message_without_an_answer_is_sent_again_with_its_id() {
+        let (mut worker, ids) = written(&["one", "two", "three"]).await;
+        worker.server_ack(&ack(&ids[0]));
+        drop_link(&mut worker);
+        assert_eq!(status(&worker, &ids[0]), Delivery::Sent);
+        assert_eq!(status(&worker, &ids[1]), Delivery::Pending);
+        // Written offline, it comes after those that were sent before it.
+        worker.handle_command(text(PEER, "four")).await;
+        let waiting: Vec<_> = queued(&worker).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(waiting[..2], ids[1..]);
+        assert_eq!(waiting.len(), 3);
+
+        worker.link_up_for_tests = Some(true);
+        worker.status = LinkStatus::Connected;
+        ready(&mut worker);
+        worker.drain_outbox();
+        assert_eq!(worker.dispatched_queued.pop().unwrap().1, ids[1]);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_was_delivered_or_is_old_is_not_sent_again() {
+        let (mut worker, ids) = written(&["read", "old"]).await;
+        worker
+            .archive
+            .set_status(PEER, &ids[0], Delivery::Read, crate::util::now())
+            .unwrap();
+        worker.unconfirmed.get_mut(&ids[1]).unwrap().written =
+            Some(crate::util::now() - ANSWER_WAIT - 1);
+        drop_link(&mut worker);
+        assert!(queued(&worker).is_empty());
+        assert_eq!(status(&worker, &ids[0]), Delivery::Read);
+        assert_eq!(status(&worker, &ids[1]), Delivery::Sent);
+    }
+
+    /// The link drops while the message is being written, and the write still succeeds.
+    #[tokio::test]
+    async fn a_message_written_to_a_link_that_dropped_waits() {
+        let (mut worker, _) = written(&[]).await;
+        worker.handle_command(text(PEER, "one")).await;
+        let (chat, id) = worker.dispatched_queued.pop().unwrap();
+        drop_link(&mut worker);
+        assert!(queued(&worker).is_empty());
+        worker
+            .handle_command(Command::Sent {
+                chat,
+                id: id.clone(),
+                error: None,
+            })
+            .await;
+        assert_eq!(status(&worker, &id), Delivery::Pending);
+        assert_eq!(queued(&worker), [(PEER.to_owned(), id)]);
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_sends_nothing_again() {
+        let (mut worker, _) = written(&["one"]).await;
+        worker.set_status(LinkStatus::LoggedOut);
+        assert!(queued(&worker).is_empty());
     }
 }
