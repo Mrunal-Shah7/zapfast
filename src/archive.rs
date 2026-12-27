@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
     Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
+    SearchScope,
 };
 
 mod broadcast_lists;
@@ -412,31 +413,56 @@ const SEARCH_COLUMNS: &str = "chat, id, sender, sender_name, from_me, timestamp,
 /// never drawn.
 const BARE_COLUMNS: &str = "chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, NULL AS thumbnail, mentions, forwarded, delivered_at, read_at, history_order";
 
-/// The lowercased text a search matches: text, captions, file names, poll
-/// questions, contact names and places, one per line.
-/// `Content::text_matching` previews from the same fields.
-const SEARCHED_TEXT: &str = "lower(
-    coalesce(json_extract(content, '$.text'), '') || char(10) ||
+macro_rules! searched_fields {
+    () => {
+        "coalesce(json_extract(content, '$.text'), '') || char(10) ||
     coalesce(json_extract(content, '$.caption'), '') || char(10) ||
     coalesce(json_extract(content, '$.file_name'), '') || char(10) ||
     coalesce(json_extract(content, '$.question'), '') || char(10) ||
     coalesce(json_extract(content, '$.display_name'), '') || char(10) ||
-    coalesce(json_extract(content, '$.name'), '')
-)";
+    coalesce(json_extract(content, '$.name'), '')"
+    };
+}
 
-/// A `LIKE` pattern that finds `needle` anywhere, with its wildcards taken
-/// as text, or `None` for a blank needle.
-fn search_pattern(needle: &str) -> Option<String> {
+/// The lowercased text a search matches: text, captions, file names, poll
+/// questions, contact names and places, one per line.
+/// `Content::text_matching` previews from the same fields.
+const SEARCHED_TEXT: &str = concat!("lower(", searched_fields!(), ")");
+
+/// The same text as it was written. SQLite's `lower` only knows A to Z, so a capital beyond
+/// those is found by a query that has it as the message does.
+const SEARCHED_TEXT_AS_IS: &str = concat!("(", searched_fields!(), ")");
+
+/// A text message that may hold a web link: one with a preview, or an address that names its
+/// scheme or starts with `www.`. [`keeps_links`] is the other half of the rule.
+const LINKED_TEXT: &str = "json_extract(content, '$.kind') = 'text'
+               AND (json_extract(content, '$.preview') IS NOT NULL
+                    OR json_extract(content, '$.text') LIKE '%http://%'
+                    OR json_extract(content, '$.text') LIKE '%https://%'
+                    OR json_extract(content, '$.text') LIKE '%www.%')";
+
+/// Whether a row of [`LINKED_TEXT`] does hold an address, as the bubble's parser finds it.
+fn keeps_links(message: &Message) -> bool {
+    !message.content.web_links().is_empty()
+}
+
+/// The `LIKE` patterns that find `needle` anywhere, with its wildcards taken as text, or `None`
+/// for a blank needle: one for [`SEARCHED_TEXT`], and one for [`SEARCHED_TEXT_AS_IS`] when the
+/// needle has a capital that SQLite's `lower` leaves alone.
+fn search_patterns(needle: &str) -> Option<(String, Option<String>)> {
     let needle = needle.trim();
-    (!needle.is_empty()).then(|| {
+    let pattern = |text: &str| {
         format!(
             "%{}%",
-            needle
-                .to_lowercase()
-                .replace('\\', "\\\\")
+            text.replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         )
+    };
+    (!needle.is_empty()).then(|| {
+        let lower = needle.to_lowercase();
+        let as_typed = (lower != needle.to_ascii_lowercase()).then(|| pattern(needle));
+        (pattern(&lower), as_typed)
     })
 }
 
@@ -1818,18 +1844,21 @@ impl Archive {
              WHERE chat = ?1 AND timestamp >= ?2 AND timestamp < ?3
              AND json_valid(content)
              AND json_extract(content, '$.kind') != 'disappearing_timer'
-             AND (?4 IS NULL OR {SEARCHED_TEXT} LIKE ?4 ESCAPE '\\')
+             AND (?4 IS NULL OR {SEARCHED_TEXT} LIKE ?4 ESCAPE '\\'
+                  OR (?6 IS NOT NULL AND {SEARCHED_TEXT_AS_IS} LIKE ?6 ESCAPE '\\'))
              ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
              LIMIT ?5"
         );
+        let (lowered, as_typed) = search_patterns(needle).unzip();
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(
             params![
                 chat,
                 from.unwrap_or(i64::MIN),
                 until.unwrap_or(i64::MAX),
-                search_pattern(needle),
-                limit as i64
+                lowered,
+                limit as i64,
+                as_typed.flatten()
             ],
             searched_message,
         )?;
@@ -1853,18 +1882,14 @@ impl Archive {
             "SELECT {BARE_COLUMNS}
              FROM messages
              WHERE chat = ?1 AND json_valid(content)
-               AND json_extract(content, '$.kind') = 'text'
-               AND (json_extract(content, '$.preview') IS NOT NULL
-                    OR json_extract(content, '$.text') LIKE '%http://%'
-                    OR json_extract(content, '$.text') LIKE '%https://%'
-                    OR json_extract(content, '$.text') LIKE '%www.%')
+               AND {LINKED_TEXT}
              ORDER BY timestamp DESC, rowid DESC"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let mut links = 0;
         for row in statement.query_map(params![chat], searched_message)? {
             let row = row?;
-            if !row.content.web_links().is_empty() {
+            if keeps_links(&row) {
                 rows.push(row);
                 links += 1;
                 if links == limit {
@@ -1893,21 +1918,56 @@ impl Archive {
     }
 
     /// Searches visible message text, filenames, polls, contacts, and places.
-    /// ASCII matching is case-insensitive; other text follows SQLite behavior.
-    pub fn search_messages(&self, needle: &str, limit: usize) -> Result<Vec<Message>> {
+    /// ASCII matching is case-insensitive; a capital beyond ASCII is found as it is typed.
+    ///
+    /// Locked chats are left out, and without `broadcasts` channels and Status too. A blank
+    /// needle finds nothing under `All`, and under another scope its newest messages.
+    pub fn search_messages(
+        &self,
+        needle: &str,
+        scope: SearchScope,
+        broadcasts: bool,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let (lowered, as_typed) = search_patterns(needle).unzip();
+        if (lowered.is_none() && scope == SearchScope::All) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let kinds = match scope {
+            SearchScope::All => "",
+            SearchScope::Media => "AND json_extract(content, '$.kind') IN ('image', 'video')",
+            SearchScope::Links => &format!("AND {LINKED_TEXT}"),
+            SearchScope::Documents => "AND json_extract(content, '$.kind') = 'document'",
+        };
+        let chats = if broadcasts {
+            ""
+        } else {
+            "AND chat != 'status@broadcast' AND chat NOT LIKE '%@newsletter'"
+        };
         let sql = format!(
             "SELECT {SEARCH_COLUMNS}
              FROM messages
-             WHERE json_valid(content) AND {SEARCHED_TEXT} LIKE ?1 ESCAPE '\\'
+             WHERE json_valid(content)
+               AND (?1 IS NULL OR {SEARCHED_TEXT} LIKE ?1 ESCAPE '\\'
+                    OR (?2 IS NOT NULL AND {SEARCHED_TEXT_AS_IS} LIKE ?2 ESCAPE '\\'))
+               AND chat NOT IN (SELECT id FROM chats WHERE locked)
+               {chats}
+               {kinds}
              ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
-             LIMIT ?2"
+             LIMIT ?3"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(
-            params![search_pattern(needle), limit as i64],
-            searched_message,
-        )?;
-        rows.collect()
+        // Which texts do hold a link is only known once they are read: no limit before that.
+        let read = if scope == SearchScope::Links {
+            -1
+        } else {
+            limit as i64
+        };
+        let rows =
+            statement.query_map(params![lowered, as_typed.flatten(), read], searched_message)?;
+        rows.filter(|row| scope != SearchScope::Links || row.as_ref().map_or(true, keeps_links))
+            .take(limit)
+            .collect()
     }
 
     /// Runs `sql` on the archive, for tests that need a row it cannot read.
@@ -4070,30 +4130,202 @@ pub(crate) mod tests {
             archive.insert_message(row, None).expect("insert");
         }
         // Match body and filename case-insensitively, newest first.
-        let hits = archive.search_messages("ENGINE", 10).expect("search");
+        let hits = archive
+            .search_messages("ENGINE", SearchScope::All, true, 10)
+            .expect("search");
         let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
         assert_eq!(ids, vec!["m2", "m1"]);
         // Escape LIKE wildcards from the search query.
-        let hits = archive.search_messages("100%", 10).expect("search");
+        let hits = archive
+            .search_messages("100%", SearchScope::All, true, 10)
+            .expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m2");
         assert!(
             archive
-                .search_messages("100&", 10)
+                .search_messages("100&", SearchScope::All, true, 10)
                 .expect("search")
                 .is_empty(),
             "the percent sign was matched literally"
         );
         assert!(
             archive
-                .search_messages("zebra", 10)
+                .search_messages("zebra", SearchScope::All, true, 10)
                 .expect("search")
                 .is_empty()
         );
         // Apply the result limit.
-        let hits = archive.search_messages("e", 1).expect("search");
+        let hits = archive
+            .search_messages("e", SearchScope::All, true, 1)
+            .expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m3", "newest first");
+    }
+
+    fn found(archive: &Archive, needle: &str, scope: SearchScope, broadcasts: bool) -> Vec<String> {
+        archive
+            .search_messages(needle, scope, broadcasts, 50)
+            .expect("search")
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect()
+    }
+
+    fn file() -> crate::model::Media {
+        crate::model::Media {
+            mime: "application/octet-stream".into(),
+            size: 1,
+            width: None,
+            height: None,
+            album: None,
+            path: None,
+            state: crate::model::MediaState::Idle,
+        }
+    }
+
+    /// One chat with one message of each kind a scope tells apart, oldest first.
+    fn kinds() -> Archive {
+        let archive = Archive::in_memory().expect("opens");
+        archive
+            .ensure_chat("1@s.whatsapp.net", "Ada")
+            .expect("chat");
+        let video = |gif, note| Content::Video {
+            caption: Some("engine".into()),
+            media: file(),
+            seconds: None,
+            gif,
+            note,
+        };
+        let rows = [
+            ("text", Content::text("The engine")),
+            (
+                "photo",
+                Content::Image {
+                    caption: Some("Engine room".into()),
+                    media: file(),
+                    motion: None,
+                },
+            ),
+            ("video", video(false, false)),
+            ("gif", video(true, false)),
+            ("round", video(false, true)),
+            (
+                "document",
+                Content::Document {
+                    media: file(),
+                    file_name: "engine.pdf".into(),
+                    caption: None,
+                    pages: None,
+                },
+            ),
+            ("link", Content::text("The engine: https://example.org/a")),
+            ("bare", Content::text("The engine at example.org")),
+            ("no address", Content::text("The engine: http://")),
+        ];
+        for (index, (id, content)) in rows.into_iter().enumerate() {
+            let mut row = message("1@s.whatsapp.net", id, index as i64 + 1, false);
+            row.content = content;
+            archive.insert_message(&row, None).expect("insert");
+        }
+        archive
+    }
+
+    #[test]
+    fn search_scopes_list_only_their_kind() {
+        let archive = kinds();
+        let of = |scope| found(&archive, "ENGINE", scope, false);
+        assert_eq!(of(SearchScope::All).len(), 9);
+        assert_eq!(of(SearchScope::Media), ["round", "gif", "video", "photo"]);
+        assert_eq!(of(SearchScope::Documents), ["document"]);
+        assert_eq!(of(SearchScope::Links), ["link"]);
+    }
+
+    #[test]
+    fn a_blank_query_lists_a_scope_and_never_everything() {
+        let archive = kinds();
+        for blank in ["", "  "] {
+            assert!(found(&archive, blank, SearchScope::All, true).is_empty());
+            assert_eq!(
+                found(&archive, blank, SearchScope::Media, false),
+                ["round", "gif", "video", "photo"]
+            );
+        }
+        // A text that holds no link takes no place from an older one that does.
+        let newest = archive
+            .search_messages("", SearchScope::Links, false, 1)
+            .expect("search");
+        assert_eq!(newest[0].id, "link");
+    }
+
+    #[test]
+    fn links_rule_is_shared() {
+        let archive = kinds();
+        let panel: Vec<_> = archive
+            .media_docs_links("1@s.whatsapp.net", 50)
+            .expect("panel")
+            .into_iter()
+            .filter(|row| matches!(row.content, Content::Text { .. }))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(panel, found(&archive, "", SearchScope::Links, false));
+    }
+
+    #[test]
+    fn search_leaves_out_locked_chats_and_unasked_broadcasts() {
+        let archive = Archive::in_memory().expect("opens");
+        for chat in [
+            "1@s.whatsapp.net",
+            "2@s.whatsapp.net",
+            "3@newsletter",
+            "status@broadcast",
+        ] {
+            archive.ensure_chat(chat, "Fixture").expect("chat");
+            let mut row = message(chat, chat, 10, false);
+            row.content = Content::text("Éclair");
+            archive.insert_message(&row, None).expect("insert");
+        }
+        archive.set_locked("2@s.whatsapp.net", true).expect("locks");
+        assert_eq!(
+            found(&archive, "Éclair", SearchScope::All, false),
+            ["1@s.whatsapp.net"]
+        );
+        let mut all = found(&archive, "Éclair", SearchScope::All, true);
+        all.sort();
+        assert_eq!(
+            all,
+            ["1@s.whatsapp.net", "3@newsletter", "status@broadcast"]
+        );
+    }
+
+    /// SQLite lowers A to Z only.
+    #[test]
+    fn search_finds_text_typed_as_stored() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Ada").expect("chat");
+        for (at, id, text) in [(10, "capital", "Éclair"), (20, "small", "éclair")] {
+            let mut row = message(chat, id, at, false);
+            row.content = Content::text(text);
+            archive.insert_message(&row, None).expect("insert");
+        }
+        for (query, expected) in [
+            ("Éclair", vec!["small", "capital"]),
+            ("ÉCLAIR", vec!["small", "capital"]),
+            ("éclair", vec!["small"]),
+        ] {
+            assert_eq!(
+                found(&archive, query, SearchScope::All, false),
+                expected,
+                "{query}"
+            );
+            let one: Vec<_> = archive
+                .search_chat_messages(chat, query, None, None, 50)
+                .expect("search")
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect();
+            assert_eq!(one, expected, "{query} in one chat");
+        }
     }
 
     #[test]
@@ -4418,7 +4650,7 @@ pub(crate) mod tests {
         assert_eq!(loaded.summary(), "Disappearing messages: 7 days");
         assert!(
             archive
-                .search_messages("Disappearing", 10)
+                .search_messages("Disappearing", SearchScope::All, true, 10)
                 .expect("search")
                 .is_empty(),
             "a timer notice is not searchable"

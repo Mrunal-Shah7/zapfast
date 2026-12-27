@@ -433,9 +433,13 @@ pub enum Command {
         id: String,
         before: PageKey,
     },
-    /// Searches visible archived message text.
+    /// Searches visible archived message text, never in locked chats. Channels and Status are
+    /// searched only with `broadcasts`. An empty query lists the newest of a scope other than
+    /// `All`.
     SearchMessages {
         query: String,
+        scope: crate::model::SearchScope,
+        broadcasts: bool,
     },
     /// Searches one chat, optionally inside a Unix-second day range.
     SearchChatMessages {
@@ -1537,7 +1541,11 @@ pub enum Event {
     /// Message search results with their query, newest first.
     SearchHits {
         query: String,
+        scope: crate::model::SearchScope,
+        broadcasts: bool,
         messages: Vec<Message>,
+        /// There are more than the ones given.
+        truncated: bool,
     },
     Typing {
         chat: ChatId,
