@@ -7869,6 +7869,12 @@ impl Worker {
                 });
             }
             Command::MarkRead { chat, receipts } => self.mark_read(chat, receipts),
+            Command::MarkReadTo {
+                chat,
+                message,
+                receipts,
+            } => self.mark_read_to(chat, &message, receipts),
+            Command::UnreadTail { chat, limit } => self.send_unread_tail(chat, limit),
             Command::MarkUnread(chat) => match self.archive.mark_unread(&chat) {
                 Ok(marked) => {
                     self.emit_chat(&chat);
@@ -10741,6 +10747,65 @@ impl Worker {
         let _ = self.archive.queue_read_sync(&chat);
         self.pump_read_sync();
         self.send_read_receipts(chat, ids);
+    }
+
+    /// Reads a chat up to one of its unread messages, and leaves what came after it unread.
+    fn mark_read_to(&mut self, chat: ChatId, message: &str, receipts: bool) {
+        // Collect before advancing the archive's read position. Newest first, so everything from
+        // the message on was there when it was shown.
+        let ids: Vec<_> = self
+            .unread_messages(&chat, u32::MAX)
+            .into_iter()
+            .skip_while(|(id, _)| id != message)
+            .collect();
+        // Not in the chat, or read in the meantime.
+        if ids.is_empty() {
+            return;
+        }
+        let _ = self.archive.mark_read_to(&chat, message);
+        self.emit_chat(&chat);
+        let _ = self.archive.queue_read_sync(&chat);
+        self.pump_read_sync();
+        if receipts {
+            self.send_read_receipts(chat, ids);
+        }
+    }
+
+    /// A chat's unread incoming messages, newest first: at most as many as it counts, because the
+    /// last read one can share the read position's second.
+    fn unread_messages(&self, chat: &str, limit: u32) -> Vec<(String, String)> {
+        let Ok(Some(row)) = self.archive.chat(chat) else {
+            return Vec::new();
+        };
+        self.archive
+            .unread_incoming(chat, limit.min(row.unread))
+            .unwrap_or_default()
+    }
+
+    /// Answers with a chat's newest unread messages without opening it: no presence, no group
+    /// details, and nothing is read.
+    fn send_unread_tail(&self, chat: ChatId, limit: u32) {
+        let mut messages = Vec::new();
+        let mut unread = 0;
+        let withheld = !self.privacy_ready;
+        if !withheld && let Ok(Some(row)) = self.archive.chat(&chat) {
+            unread = row.unread;
+            messages = self
+                .unread_messages(&chat, limit)
+                .iter()
+                .rev()
+                .filter_map(|(id, _)| self.archive.message(&chat, id).ok().flatten())
+                .collect();
+            for message in &mut messages {
+                self.polish(message);
+            }
+        }
+        self.emit(Event::UnreadTail {
+            chat,
+            messages,
+            unread,
+            withheld,
+        });
     }
 
     fn pump_read_sync(&mut self) {
@@ -25771,6 +25836,179 @@ mod receipt_tests {
         );
         worker.on_receipt(&receipt(PEER, &["third"], ReceiptType::ReadSelf));
         assert_eq!(unread(&worker), 0);
+    }
+
+    /// Asks for a chat's unread tail and gives the ids, the count and whether it was withheld.
+    async fn unread_tail(
+        worker: &mut Worker,
+        events: &std::sync::mpsc::Receiver<Event>,
+        chat: &str,
+        limit: u32,
+    ) -> (Vec<String>, u32, bool) {
+        while events.try_recv().is_ok() {}
+        worker
+            .handle_command(Command::UnreadTail {
+                chat: chat.into(),
+                limit,
+            })
+            .await;
+        let mut answers: Vec<Event> = events.try_iter().collect();
+        assert_eq!(answers.len(), 1, "one answer and nothing else");
+        let Some(Event::UnreadTail {
+            chat: answered,
+            messages,
+            unread,
+            withheld,
+        }) = answers.pop()
+        else {
+            panic!("the answer is the unread tail");
+        };
+        assert_eq!(answered, chat);
+        let ids = messages.into_iter().map(|message| message.id).collect();
+        (ids, unread, withheld)
+    }
+
+    async fn read_to(worker: &mut Worker, message: &str) {
+        worker
+            .handle_command(Command::MarkReadTo {
+                chat: PEER.into(),
+                message: message.into(),
+                receipts: false,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unread_tail_reads_only_unread_incoming() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(incoming("older", 50), None, None);
+        worker.store_message(incoming("read", 100), None, None);
+        worker.mark_read(PEER.into(), false);
+        // It shares the second of the last read message.
+        worker.store_message(incoming("same second", 100), None, None);
+        worker.store_message(incoming("later", 300), None, None);
+        // Rows that are no unread message: ours, a call and a timer notice.
+        worker
+            .archive
+            .insert_message(&own_message("ours", 310), None)
+            .unwrap();
+        for id in ["zapfast-call-1", "zapfast-timer-1"] {
+            worker
+                .archive
+                .insert_message(&incoming(id, 320), None)
+                .unwrap();
+        }
+        assert_eq!(
+            unread_tail(&mut worker, &events, PEER, 8).await,
+            (vec!["same second".into(), "later".into()], 2, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_tail_is_oldest_first_and_limited() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        for (id, at) in [("one", 100), ("two", 200), ("three", 300)] {
+            worker.store_message(incoming(id, at), None, None);
+        }
+        assert_eq!(
+            unread_tail(&mut worker, &events, PEER, 2).await,
+            (vec!["two".into(), "three".into()], 3, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_tail_of_a_missing_chat_is_empty() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        assert_eq!(
+            unread_tail(&mut worker, &events, "nobody@s.whatsapp.net", 8).await,
+            (vec![], 0, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_tail_is_withheld_before_privacy_is_ready() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(incoming("one", 100), None, None);
+        worker.privacy_ready = false;
+        assert_eq!(
+            unread_tail(&mut worker, &events, PEER, 8).await,
+            (vec![], 0, true)
+        );
+        assert!(
+            worker.withheld_pages.is_empty(),
+            "nothing is kept to be answered later"
+        );
+        worker.privacy_ready = true;
+        assert_eq!(
+            unread_tail(&mut worker, &events, PEER, 8).await,
+            (vec!["one".into()], 1, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_tail_changes_nothing() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(incoming("read", 100), None, None);
+        worker.mark_read(PEER.into(), false);
+        worker.store_message(incoming("new", 200), None, None);
+        let pending = worker.archive.pending_reads().unwrap();
+        // `unread_tail` also checks that its answer is the only event.
+        unread_tail(&mut worker, &events, PEER, 8).await;
+        assert_eq!(unread(&worker), 1);
+        assert_eq!(worker.archive.read_through(PEER).unwrap(), Some(100));
+        assert_eq!(worker.archive.pending_reads().unwrap(), pending);
+    }
+
+    #[tokio::test]
+    async fn mark_read_to_leaves_newer_messages_unread() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        for (id, at) in [("one", 100), ("two", 200), ("three", 200), ("four", 300)] {
+            worker.store_message(incoming(id, at), None, None);
+        }
+        read_to(&mut worker, "two").await;
+        assert_eq!(unread(&worker), 2);
+        assert_eq!(
+            unread_tail(&mut worker, &events, PEER, 8).await,
+            (vec!["three".into(), "four".into()], 2, false)
+        );
+        read_to(&mut worker, "four").await;
+        assert_eq!(unread(&worker), 0);
+    }
+
+    #[tokio::test]
+    async fn mark_read_to_syncs_its_own_position() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(incoming("shown", 100), None, None);
+        worker.store_message(incoming("newer", 300), None, None);
+        while events.try_recv().is_ok() {}
+        read_to(&mut worker, "shown").await;
+        assert_eq!(
+            worker.archive.pending_reads().unwrap(),
+            vec![(PEER.into(), 100)],
+            "the phone is told no more than was read"
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::ChatUpdated(chat) if chat.unread == 1))
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_read_to_an_unknown_message_changes_nothing() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.store_message(incoming("one", 100), None, None);
+        worker.mark_read(PEER.into(), false);
+        worker.store_message(incoming("two", 200), None, None);
+        let pending = worker.archive.pending_reads().unwrap();
+        while events.try_recv().is_ok() {}
+        // "one" is known but was read already, so a late read of it is nothing either.
+        for id in ["unknown", "one"] {
+            read_to(&mut worker, id).await;
+            assert_eq!(unread(&worker), 1);
+            assert_eq!(worker.archive.pending_reads().unwrap(), pending);
+            assert!(events.try_recv().is_err());
+        }
     }
 
     #[test]

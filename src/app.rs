@@ -4103,6 +4103,8 @@ impl App {
                 }
             }
             Event::Incoming { chat, message } => self.maybe_notify(&chat, &message),
+            // Only asked for by the Android bridge.
+            Event::UnreadTail { .. } => {}
             Event::Picked {
                 chat,
                 paths,
