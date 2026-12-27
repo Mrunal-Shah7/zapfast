@@ -334,6 +334,19 @@ pub enum Command {
         chat: ChatId,
         receipts: bool,
     },
+    /// Marks a chat read up to one of its unread messages, as a notification's read does: what came
+    /// after it stays unread.
+    MarkReadTo {
+        chat: ChatId,
+        message: String,
+        receipts: bool,
+    },
+    /// Asks for a chat's newest unread incoming messages, for a notification. It only reads: the
+    /// chat is not opened. Answered with [`Event::UnreadTail`].
+    UnreadTail {
+        chat: ChatId,
+        limit: u32,
+    },
     /// Marks a chat with nothing pending as unread, here and on the phone.
     MarkUnread(ChatId),
     /// Follows one of our group messages' receipts while "Message info" is
@@ -1511,6 +1524,14 @@ pub enum Event {
     Incoming {
         chat: ChatId,
         message: Box<Message>,
+    },
+    /// The newest unread incoming messages, oldest first, for a notification, and how many are
+    /// unread in all. `withheld` when private chats are not known yet: ask again later.
+    UnreadTail {
+        chat: ChatId,
+        messages: Vec<Message>,
+        unread: u32,
+        withheld: bool,
     },
     Contacts(Vec<Contact>),
     /// Message search results with their query, newest first.
