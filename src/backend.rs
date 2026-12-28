@@ -180,6 +180,63 @@ pub struct UploadRequest {
     pub caption: Option<String>,
     pub mentions: Vec<String>,
     pub quoting: Option<crate::model::ReplyTarget>,
+    pub form: UploadForm,
+}
+
+/// What the file of an [`UploadRequest`] goes as.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum UploadForm {
+    /// By its type, or as a document.
+    #[default]
+    Media,
+    /// A WebP, as a sticker.
+    Sticker,
+    /// An MP4 that plays by itself, over and over: the file, or for one found through GIPHY its address there, and then
+    /// there is no file.
+    Gif {
+        width: u32,
+        height: u32,
+        giphy: Option<String>,
+    },
+}
+
+/// Without the address: it tells what was looked for.
+impl std::fmt::Debug for UploadForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Media => "Media",
+            Self::Sticker => "Sticker",
+            Self::Gif { .. } => "Gif",
+        })
+    }
+}
+
+/// How importing, adding or making stickers for a caller went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StickerResult {
+    Imported {
+        name: String,
+    },
+    Added {
+        name: String,
+    },
+    /// It is a favorite now, and nothing was sent.
+    Made {
+        path: PathBuf,
+    },
+    Failed(StickerFailure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StickerFailure {
+    Offline,
+    /// It is no pack, or no picture, that can be read.
+    Unreadable,
+    /// There is a pack of this name already.
+    Duplicate {
+        name: String,
+    },
+    Other,
 }
 
 /// How a `SendUpload`, or a `SendVoice` with a caller, goes. `Stored` comes at most once and before the end;
@@ -725,9 +782,22 @@ pub enum Command {
     ForgetSticker {
         path: PathBuf,
     },
-    /// Imports a pack from a signal.art link.
+    /// Imports a pack from a signal.art link. A caller hears how it went in
+    /// `Event::StickerResult`, and a pack that is there already is refused.
     ImportStickerUrl {
         url: String,
+        caller: Option<String>,
+    },
+    /// Imports a .wastickers or zip archive, which is only read. Its pack is
+    /// named after the file when it does not name itself.
+    ImportStickerArchive {
+        path: PathBuf,
+        caller: Option<String>,
+    },
+    /// Turns a received Lottie sticker into an animated WebP, for a reader
+    /// that cannot draw it; answered by `Event::LottieConverted`.
+    ConvertLottie {
+        path: PathBuf,
     },
     /// Selects and imports a .wastickers or zip archive.
     #[cfg(feature = "desktop")]
@@ -904,7 +974,8 @@ pub enum Command {
     },
     /// Internal pack-import result. An empty error means the picker was canceled.
     StickerPackImported {
-        result: Result<String, String>,
+        result: Result<String, sticker_import::ImportError>,
+        caller: Option<String>,
     },
     /// Downloads a sticker pack shared in a chat so it can be viewed.
     ViewStickerPack {
@@ -919,6 +990,7 @@ pub enum Command {
     AddStickerPack {
         dir: PathBuf,
         name: String,
+        caller: Option<String>,
     },
     /// Sends a pack as a WhatsApp sticker pack message.
     SendStickerPack {
@@ -934,7 +1006,7 @@ pub enum Command {
         result: Result<(PathBuf, u32, u32, bool), String>,
     },
     /// Makes a sticker from a picture, then adds it to favorites or, with a
-    /// chat, sends it there.
+    /// chat, sends it there. With a caller it only becomes a favorite.
     MakeSticker {
         source: PathBuf,
         crop: crate::model::StickerCrop,
@@ -942,12 +1014,14 @@ pub enum Command {
         emojis: Vec<String>,
         chat: Option<ChatId>,
         quoting: Option<crate::model::ReplyTarget>,
+        caller: Option<String>,
     },
     /// Internal: a made sticker, and where it goes.
     StickerMade {
-        result: Result<PathBuf, String>,
+        result: Result<PathBuf, sticker_import::ImportError>,
         chat: Option<ChatId>,
         quoting: Option<crate::model::ReplyTarget>,
+        caller: Option<String>,
     },
     /// Builds a bounded pasted-picture preview away from the UI thread.
     PreparePicturePreview {
@@ -1657,6 +1731,17 @@ pub enum Event {
         caller: String,
         chat: ChatId,
         result: UploadResult,
+    },
+    /// How importing, adding or making stickers for `caller` went.
+    StickerResult {
+        caller: String,
+        result: StickerResult,
+    },
+    /// The animated WebP of the Lottie sticker at `path`; `None` when it could
+    /// not be made.
+    LottieConverted {
+        path: PathBuf,
+        result: Option<PathBuf>,
     },
     /// A motion photo's clip finished downloading, or failed.
     Motion {

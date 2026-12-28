@@ -5,6 +5,43 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Why a pack was not imported, or a sticker not made. Its text is what the
+/// window says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportError {
+    Offline(String),
+    Unreadable(String),
+    /// There is a pack of this name already.
+    Duplicate(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Offline(text) | Self::Unreadable(text) | Self::Other(text) => f.write_str(text),
+            Self::Duplicate(name) => write!(f, "There is a sticker pack called \"{name}\" already"),
+        }
+    }
+}
+
+impl From<String> for ImportError {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+impl From<ImportError> for super::StickerFailure {
+    fn from(error: ImportError) -> Self {
+        match error {
+            ImportError::Offline(_) => Self::Offline,
+            ImportError::Unreadable(_) => Self::Unreadable,
+            ImportError::Duplicate(name) => Self::Duplicate { name },
+            ImportError::Other(_) => Self::Other,
+        }
+    }
+}
+
 /// The most one archive entry may hold once inflated. WhatsApp's own
 /// stickers stay under 500 KB; a .wastickers picture may still be a PNG to
 /// convert.
@@ -238,30 +275,50 @@ fn signal_agent() -> Result<ureq::Agent, String> {
         .into())
 }
 
-fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, ImportError> {
     agent
         .get(url)
         .call()
-        .map_err(|error| format!("signal.art request failed: {error}"))?
+        .map_err(|error| {
+            let text = format!("signal.art request failed: {error}");
+            match error {
+                // It answered: the pack is not there.
+                ureq::Error::StatusCode(_) => ImportError::Other(text),
+                _ => ImportError::Offline(text),
+            }
+        })?
         .body_mut()
         .read_to_vec()
-        .map_err(|error| format!("Could not read the signal.art response: {error}"))
+        .map_err(|error| {
+            ImportError::Offline(format!("Could not read the signal.art response: {error}"))
+        })
 }
 
-/// Downloads a signal.art pack into a directory named after its title.
-pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
+/// Downloads a signal.art pack into a directory named after its title. With
+/// `refuse_duplicate`, not when there is a pack of that name.
+pub fn import_signal_pack(
+    url: &str,
+    packs: &Path,
+    refuse_duplicate: bool,
+) -> Result<String, ImportError> {
     let (id, key) = parse_signal_url(url)?;
-    let agent = signal_agent()?;
+    let agent = signal_agent().map_err(ImportError::Offline)?;
     let manifest = decrypt_blob(
         &fetch(
             &agent,
             &format!("https://cdn.signal.org/stickers/{id}/manifest.proto"),
         )?,
         &key,
-    )?;
-    let (title, stickers) = parse_manifest(&manifest)?;
+    )
+    .map_err(ImportError::Unreadable)?;
+    let (title, stickers) = parse_manifest(&manifest).map_err(ImportError::Unreadable)?;
     if stickers.is_empty() {
-        return Err("This pack contains no stickers".to_owned());
+        return Err(ImportError::Unreadable(
+            "This pack contains no stickers".to_owned(),
+        ));
+    }
+    if refuse_duplicate {
+        refuse_known(packs, &title)?;
     }
     let ids: Vec<u64> = stickers.iter().map(|sticker| sticker.id).collect();
     // Download several of the pack's files concurrently.
@@ -300,15 +357,20 @@ pub fn import_signal_pack(url: &str, packs: &Path) -> Result<String, String> {
             Some(crate::sticker_meta::write(&webp, &info).unwrap_or(webp))
         })
         .collect();
-    write_pack(packs, &title, files)
+    write_pack(packs, &title, files, refuse_duplicate)
 }
 
 /// Imports a .wastickers or zip archive. Uses `title.txt` or the filename as title.
-pub fn import_archive(path: &Path, packs: &Path) -> Result<String, String> {
+pub fn import_archive(
+    path: &Path,
+    packs: &Path,
+    refuse_duplicate: bool,
+) -> Result<String, ImportError> {
     let file =
         std::fs::File::open(path).map_err(|error| format!("Could not open the file: {error}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|error| format!("This file is not a sticker archive: {error}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        ImportError::Unreadable(format!("This file is not a sticker archive: {error}"))
+    })?;
     let mut title: Option<String> = None;
     let mut pictures: Vec<(String, Vec<u8>)> = Vec::new();
     let mut budget = MAX_ARCHIVE_BYTES;
@@ -351,7 +413,7 @@ pub fn import_archive(path: &Path, packs: &Path) -> Result<String, String> {
         .into_iter()
         .filter_map(|(_, bytes)| webp_bytes(bytes))
         .collect();
-    write_pack(packs, &title, files)
+    write_pack(packs, &title, files, refuse_duplicate)
 }
 
 /// Unpacks a WhatsApp sticker pack zip into `dir`, in the pack's order and
@@ -423,7 +485,12 @@ pub fn extract_whatsapp_pack(
 
 /// Copies a pack's stickers into a new pack folder named after it, and
 /// returns the folder's name.
-pub fn copy_pack(from: &Path, packs: &Path, name: &str) -> Result<String, String> {
+pub fn copy_pack(
+    from: &Path,
+    packs: &Path,
+    name: &str,
+    refuse_duplicate: bool,
+) -> Result<String, ImportError> {
     let mut stickers: Vec<PathBuf> = std::fs::read_dir(from)
         .map_err(|error| error.to_string())?
         .flatten()
@@ -439,7 +506,7 @@ pub fn copy_pack(from: &Path, packs: &Path, name: &str) -> Result<String, String
         .map(std::fs::read)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    write_pack(packs, name, files)
+    write_pack(packs, name, files, refuse_duplicate)
 }
 
 /// A pack's tray icon (a 96-pixel WebP) and thumbnail (a 252-pixel JPEG on
@@ -472,9 +539,19 @@ pub fn pack_art(first: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Writes pack images to a new directory named after the title.
-fn write_pack(packs: &Path, title: &str, files: Vec<Vec<u8>>) -> Result<String, String> {
+fn write_pack(
+    packs: &Path,
+    title: &str,
+    files: Vec<Vec<u8>>,
+    refuse_duplicate: bool,
+) -> Result<String, ImportError> {
     if files.is_empty() {
-        return Err("No stickers could be read from this pack".to_owned());
+        return Err(ImportError::Unreadable(
+            "No stickers could be read from this pack".to_owned(),
+        ));
+    }
+    if refuse_duplicate {
+        refuse_known(packs, title)?;
     }
     let dir = unique_pack_dir(packs, title)?;
     for (index, bytes) in files.iter().enumerate() {
@@ -544,7 +621,7 @@ fn animation_frames(bytes: &[u8]) -> Option<Vec<(image::RgbaImage, u32)>> {
 }
 
 /// Encodes frames as a lossy animated WebP at sticker size.
-fn encode_animated(frames: Vec<(image::RgbaImage, u32)>) -> Option<Vec<u8>> {
+pub(crate) fn encode_animated(frames: Vec<(image::RgbaImage, u32)>) -> Option<Vec<u8>> {
     use webp_animation::prelude::*;
     let (source_width, source_height) = frames.first().map(|(frame, _)| frame.dimensions())?;
     let scale = (512.0 / f64::from(source_width.max(source_height))).min(1.0);
@@ -575,19 +652,36 @@ fn encode_animated(frames: Vec<(image::RgbaImage, u32)>) -> Option<Vec<u8>> {
     Some(encoder.finalize(clock).ok()?.to_vec())
 }
 
-/// Creates a unique pack directory from a sanitized title.
-pub(super) fn unique_pack_dir(root: &Path, title: &str) -> Result<PathBuf, String> {
+/// The folder name a pack's title gives.
+fn folder_name(title: &str) -> String {
     let clean: String = title
         .trim()
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
         .take(60)
         .collect();
-    let base = if clean.trim().is_empty() {
+    if clean.trim().is_empty() {
         "Stickers".to_owned()
     } else {
         clean.trim().to_owned()
-    };
+    }
+}
+
+/// Refuses a title whose folder is there already, whatever its case.
+fn refuse_known(packs: &Path, title: &str) -> Result<(), ImportError> {
+    let wanted = folder_name(title).to_lowercase();
+    let known = std::fs::read_dir(packs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| name.to_lowercase() == wanted);
+    known.map_or(Ok(()), |name| Err(ImportError::Duplicate(name)))
+}
+
+/// Creates a unique pack directory from a sanitized title.
+pub(super) fn unique_pack_dir(root: &Path, title: &str) -> Result<PathBuf, String> {
+    let base = folder_name(title);
     for attempt in 0..100 {
         let name = if attempt == 0 {
             base.clone()
@@ -701,7 +795,7 @@ mod tests {
         std::io::Write::write_all(&mut writer, &tiny_png()).expect("writes");
         writer.finish().expect("finishes");
         let packs = root.join("packs");
-        let title = import_archive(&archive_path, &packs).expect("imports");
+        let title = import_archive(&archive_path, &packs, false).expect("imports");
         assert_eq!(title, "Happy Frogs");
         let mut files: Vec<String> = std::fs::read_dir(packs.join("Happy Frogs"))
             .expect("lists")
@@ -715,9 +809,90 @@ mod tests {
             "tray and title stay out"
         );
         // Reimporting creates a separate numbered directory.
-        let again = import_archive(&archive_path, &packs).expect("imports");
+        let again = import_archive(&archive_path, &packs, false).expect("imports");
         assert_eq!(again, "Happy Frogs 2");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An archive at `path` with `files`.
+    fn zipped(path: &Path, files: &[(&str, &[u8])]) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(path).expect("creates"));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in files {
+            writer.start_file(*name, options).expect("starts");
+            writer.write_all(bytes).expect("writes");
+        }
+        writer.finish().expect("finishes");
+    }
+
+    #[test]
+    fn a_pack_that_is_there_is_refused_only_when_asked_to() {
+        let root = tempfile::tempdir().expect("temp");
+        let packs = root.path().join("packs");
+        let archive = root.path().join("Happy Frogs.zip");
+        zipped(&archive, &[("1.png", &tiny_png())]);
+        assert_eq!(
+            import_archive(&archive, &packs, true).as_deref(),
+            Ok("Happy Frogs")
+        );
+        let shouted = root.path().join("HAPPY FROGS.wastickers");
+        std::fs::copy(&archive, &shouted).expect("copies");
+        assert_eq!(
+            import_archive(&shouted, &packs, true),
+            Err(ImportError::Duplicate("Happy Frogs".to_owned()))
+        );
+        assert_eq!(
+            copy_pack(&packs.join("Happy Frogs"), &packs, "Happy Frogs", true),
+            Err(ImportError::Duplicate("Happy Frogs".to_owned()))
+        );
+        assert_eq!(
+            std::fs::read_dir(&packs).expect("lists").count(),
+            1,
+            "nothing was written"
+        );
+        assert_eq!(
+            import_archive(&archive, &packs, false).as_deref(),
+            Ok("Happy Frogs 2")
+        );
+    }
+
+    #[test]
+    fn why_an_archive_is_not_imported() {
+        let root = tempfile::tempdir().expect("temp");
+        let packs = root.path().join("packs");
+        let file = root.path().join("notes.zip");
+        std::fs::write(&file, "not a zip").expect("writes");
+        let broken = import_archive(&file, &packs, true).expect_err("no archive");
+        assert!(matches!(broken, ImportError::Unreadable(_)));
+        assert!(
+            broken
+                .to_string()
+                .starts_with("This file is not a sticker archive: ")
+        );
+        // A picture that inflates too far is skipped, and then none is left.
+        zipped(
+            &file,
+            &[("1.png", &vec![0u8; MAX_ENTRY_BYTES as usize + 1])],
+        );
+        let empty = import_archive(&file, &packs, true).expect_err("no stickers");
+        assert_eq!(
+            empty,
+            ImportError::Unreadable("No stickers could be read from this pack".to_owned())
+        );
+        let gone = import_archive(&root.path().join("gone.zip"), &packs, true);
+        assert!(matches!(gone, Err(ImportError::Other(_))));
+    }
+
+    #[test]
+    fn a_server_that_is_not_there_is_offline() {
+        // Nothing listens on port 1.
+        let agent = signal_agent().expect("agent");
+        let error = fetch(&agent, "https://127.0.0.1:1/manifest.proto").expect_err("no server");
+        assert!(matches!(error, ImportError::Offline(_)));
+        assert!(error.to_string().starts_with("signal.art request failed: "));
     }
 
     #[test]
@@ -817,7 +992,10 @@ mod tests {
             "the pack's order is kept"
         );
         let packs = root.path().join("packs");
-        assert_eq!(copy_pack(&dir, &packs, "Frogs").expect("copies"), "Frogs");
+        assert_eq!(
+            copy_pack(&dir, &packs, "Frogs", false).expect("copies"),
+            "Frogs"
+        );
         assert_eq!(
             std::fs::read_dir(packs.join("Frogs"))
                 .expect("lists")
@@ -876,7 +1054,7 @@ mod tests {
             "https://signal.art/addstickers/#pack_id=9acc9e8aba563d26a4994e69263e3b25&pack_key=5a6dff3948c28efb9b7aaf93ecc375c69fc316e78077ed26867a14d10a0f6a12"
                 .to_owned()
         });
-        let title = import_signal_pack(&url, &root).expect("imports");
+        let title = import_signal_pack(&url, &root, false).expect("imports");
         let mut files = 0;
         let mut moving = 0;
         for entry in std::fs::read_dir(root.join(&title))

@@ -16,7 +16,7 @@ fn plain(emoji: &str) -> String {
 
 /// Emojis a search term names: the emoji itself, or every emoji whose name
 /// or shortcode contains the word.
-fn named_emojis(word: &str) -> HashSet<String> {
+pub fn named_emojis(word: &str) -> HashSet<String> {
     let mut found = HashSet::new();
     if let Some(emoji) = emojis::get(word) {
         found.insert(plain(emoji.as_str()));

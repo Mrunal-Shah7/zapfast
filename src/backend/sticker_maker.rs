@@ -2,6 +2,7 @@
 //! pixels, encoded as a still WebP under WhatsApp's 100 KB limit, with the
 //! chosen emojis in its metadata.
 
+use super::sticker_import::ImportError;
 use crate::model::StickerCrop;
 
 /// WhatsApp's sticker side, in pixels.
@@ -24,9 +25,11 @@ pub fn make(
     crop: StickerCrop,
     transparent: bool,
     emojis: &[String],
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ImportError> {
     let picture = image::load_from_memory(bytes)
-        .map_err(|error| format!("This picture could not be read: {error}"))?
+        .map_err(|error| {
+            ImportError::Unreadable(format!("This picture could not be read: {error}"))
+        })?
         .to_rgba8();
     let crop = crop.clamped(picture.width(), picture.height());
     let square =

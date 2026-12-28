@@ -3982,6 +3982,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.gif_error = Some(crate::model::GifError {
                     message: "GIPHY rejected the API key (error 401).".into(),
                     bad_key: true,
+                    kind: crate::model::GifFailure::BadKey,
                 });
             }
             // With "voice": the menu of a playable voice message, which
@@ -14953,6 +14954,7 @@ mod tests {
             app.gif_error = Some(crate::model::GifError {
                 message: "Page failed".into(),
                 bad_key: false,
+                kind: crate::model::GifFailure::Other,
             });
             render(&mut app, &ctx);
             ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("gif-search")));
@@ -14989,6 +14991,7 @@ mod tests {
         app.gif_error = Some(crate::model::GifError {
             message: "Key rejected".into(),
             bad_key: true,
+            kind: crate::model::GifFailure::BadKey,
         });
         for _ in 0..3 {
             render(&mut app, &ctx);

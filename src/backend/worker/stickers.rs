@@ -459,16 +459,18 @@ impl Worker {
         });
     }
 
-    /// Makes a sticker a favorite here and on the phone.
-    pub(super) fn favorite_sticker(&mut self, path: &Path) {
+    /// Makes a sticker a favorite here and on the phone; false when it could
+    /// not be kept.
+    pub(super) fn favorite_sticker(&mut self, path: &Path) -> bool {
         let hash = match super::super::sticker_store::save(&self.dirs.saved_sticker_dir(), path) {
             Ok(hash) => hash,
             Err(error) => {
                 self.emit(Event::Error(format!("Could not add to favorites: {error}")));
-                return;
+                return false;
             }
         };
         self.favorite_changed_here(hash, true);
+        true
     }
 
     /// Removes a favorite here and on the phone.
@@ -1053,17 +1055,91 @@ impl Worker {
     }
 
     /// Copies a viewed pack into the packs here, under its own name.
-    pub(super) fn add_sticker_pack(&mut self, dir: &Path, name: &str) {
+    pub(super) fn add_sticker_pack(&mut self, dir: &Path, name: &str, caller: Option<String>) {
         let root = self.dirs.sticker_cache_dir();
         if !dir.starts_with(&root) {
+            if let Some(caller) = caller {
+                self.sticker_result(caller, StickerResult::Failed(StickerFailure::Other));
+            }
             return;
         }
-        match super::super::sticker_import::copy_pack(dir, &self.packs_dir(), name) {
-            Ok(name) => {
-                self.emit_stickers();
-                self.emit(Event::Info(format!("Added sticker pack \"{name}\"")));
+        let copied =
+            super::super::sticker_import::copy_pack(dir, &self.packs_dir(), name, caller.is_some());
+        if copied.is_ok() {
+            self.emit_stickers();
+        }
+        match (copied, caller) {
+            (Ok(name), Some(caller)) => self.sticker_result(caller, StickerResult::Added { name }),
+            (Err(error), Some(caller)) => {
+                self.sticker_result(caller, StickerResult::Failed(error.into()))
             }
-            Err(error) => self.emit(Event::Error(format!("Could not add sticker pack: {error}"))),
+            (Ok(name), None) => self.emit(Event::Info(format!("Added sticker pack \"{name}\""))),
+            (Err(error), None) => {
+                self.emit(Event::Error(format!("Could not add sticker pack: {error}")))
+            }
+        }
+    }
+
+    fn sticker_result(&self, caller: String, result: StickerResult) {
+        self.emit(Event::StickerResult { caller, result });
+    }
+
+    /// A pack was imported, or not. Without a caller an empty error is a file
+    /// picker that was closed.
+    pub(super) fn sticker_pack_imported(
+        &mut self,
+        result: Result<String, ImportError>,
+        caller: Option<String>,
+    ) {
+        match (result, caller) {
+            (Ok(name), caller) => {
+                self.emit_stickers();
+                match caller {
+                    Some(caller) => self.sticker_result(caller, StickerResult::Imported { name }),
+                    None => {
+                        self.emit(Event::Info(format!("Added sticker pack \"{name}\"")));
+                    }
+                }
+            }
+            (Err(error), Some(caller)) => {
+                self.sticker_result(caller, StickerResult::Failed(error.into()));
+            }
+            (Err(ImportError::Other(error)), None) if error.is_empty() => self.emit_stickers(),
+            (Err(error), None) => {
+                self.emit(Event::Error(format!("Could not add sticker pack: {error}")));
+            }
+        }
+    }
+
+    /// A sticker was made, or not. For a caller it becomes a favorite and is
+    /// never sent: the caller sends the file itself.
+    pub(super) fn sticker_made(
+        &mut self,
+        result: Result<PathBuf, ImportError>,
+        chat: Option<ChatId>,
+        quoting: Option<crate::model::ReplyTarget>,
+        caller: Option<String>,
+    ) {
+        match (result, caller, chat) {
+            (Ok(path), Some(caller), _) => {
+                let result = if self.favorite_sticker(&path) {
+                    StickerResult::Made { path }
+                } else {
+                    StickerResult::Failed(StickerFailure::Other)
+                };
+                self.sticker_result(caller, result);
+            }
+            (Err(error), Some(caller), _) => {
+                self.sticker_result(caller, StickerResult::Failed(error.into()));
+            }
+            (Ok(path), None, Some(chat)) => self.send_sticker(chat, path, quoting),
+            (Ok(path), None, None) => {
+                self.favorite_sticker(&path);
+                self.emit(Event::Info("Added to favorites".to_owned()));
+            }
+            (Err(error), None, _) => {
+                self.emit(Event::Error(format!("Could not make the sticker: {error}")));
+            }
         }
     }
 
@@ -1233,6 +1309,102 @@ mod tests {
         let root = tempfile::tempdir().expect("temp");
         worker.dirs = crate::paths::AppDirs::under(root.path()).as_account();
         (worker, root, events, commands)
+    }
+
+    fn results(events: &std::sync::mpsc::Receiver<Event>) -> Vec<StickerResult> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::StickerResult { caller, result } => {
+                    assert_eq!(caller, "maker-1");
+                    Some(result)
+                }
+                Event::Info(_) | Event::Error(_) | Event::SendRefused { .. } => {
+                    panic!("told twice")
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    const MAKER: Option<&str> = Some("maker-1");
+
+    #[tokio::test]
+    async fn a_caller_hears_how_a_pack_was_added() {
+        let (mut worker, _root, events, _commands) = sticker_worker();
+        let viewed = worker.dirs.sticker_cache_dir().join("viewed");
+        std::fs::create_dir_all(&viewed).expect("dirs");
+        std::fs::write(viewed.join("000.webp"), sticker_bytes("a")).expect("writes");
+        let elsewhere = worker.dirs.saved_sticker_dir();
+        for (dir, name, result) in [
+            (
+                &viewed,
+                "Ducks",
+                StickerResult::Added {
+                    name: "Ducks".into(),
+                },
+            ),
+            (
+                &viewed,
+                "ducks",
+                StickerResult::Failed(StickerFailure::Duplicate {
+                    name: "Ducks".into(),
+                }),
+            ),
+            (
+                &elsewhere,
+                "Ducks",
+                StickerResult::Failed(StickerFailure::Other),
+            ),
+        ] {
+            worker.add_sticker_pack(dir, name, MAKER.map(str::to_owned));
+            assert_eq!(results(&events), [result]);
+        }
+        // As the window asks.
+        worker.add_sticker_pack(&viewed, "Ducks", None);
+        assert!(events.try_iter().any(
+            |event| matches!(event, Event::Info(text) if text == "Added sticker pack \"Ducks 2\"")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sticker_made_for_a_caller_is_a_favorite_and_not_sent() {
+        let (mut worker, root, events, _commands) = sticker_worker();
+        let made = root.path().join("made.webp");
+        std::fs::write(&made, sticker_bytes("made")).expect("writes");
+        let caller = || MAKER.map(str::to_owned);
+        let chat = Some("1@s.whatsapp.net".to_owned());
+        worker.sticker_made(Ok(made.clone()), chat, None, caller());
+        assert_eq!(results(&events), [StickerResult::Made { path: made }]);
+        worker.emit_stickers();
+        assert_eq!(favorites_listed(&events).expect("listed").len(), 1);
+        let unreadable = ImportError::Unreadable("This picture could not be read: x".into());
+        worker.sticker_made(Err(unreadable), None, None, caller());
+        assert_eq!(
+            results(&events),
+            [StickerResult::Failed(StickerFailure::Unreadable)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_hears_how_an_import_ended_and_the_window_reads_it() {
+        let (mut worker, _root, events, _commands) = sticker_worker();
+        worker.sticker_pack_imported(Ok("Frogs".into()), MAKER.map(str::to_owned));
+        let name = "Frogs".to_owned();
+        assert_eq!(results(&events), [StickerResult::Imported { name }]);
+        let offline = || ImportError::Offline("signal.art request failed: x".into());
+        worker.sticker_pack_imported(Err(offline()), MAKER.map(str::to_owned));
+        assert_eq!(
+            results(&events),
+            [StickerResult::Failed(StickerFailure::Offline)]
+        );
+        worker.sticker_pack_imported(Err(offline()), None);
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::Error(text)
+            if text == "Could not add sticker pack: signal.art request failed: x"))
+        );
     }
 
     fn favorites_listed(events: &std::sync::mpsc::Receiver<Event>) -> Option<Vec<PathBuf>> {

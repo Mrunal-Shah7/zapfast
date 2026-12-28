@@ -467,6 +467,7 @@ mod tests {
                 result: Ok("fixture-made-sticker.webp".into()),
                 chat: Some(PEER.into()),
                 quoting: None,
+                caller: None,
             })
             .await;
         let events: Vec<_> = events.try_iter().collect();

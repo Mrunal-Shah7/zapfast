@@ -56,6 +56,7 @@ mod interactive;
 mod link_preview;
 mod link_preview_setting;
 mod link_watch;
+mod lottie_webp;
 mod new_group;
 mod outbox;
 mod poll_history;
@@ -68,16 +69,17 @@ mod stickers;
 mod write_batching;
 
 use super::{
-    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent,
-    UploadFailure, UploadRequest, UploadResult, Waker, read_sync::ReadSync,
+    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn,
+    StickerFailure, StickerResult, Unsent, UploadFailure, UploadForm, UploadRequest, UploadResult,
+    Waker, read_sync::ReadSync, sticker_import::ImportError,
 };
 use crate::app::PAGE;
 use crate::archive::Archive;
 use crate::model::UploadGate;
 use crate::model::{
     ATTACHMENT_DOWNLOAD_LIMIT, Chat, ChatId, ChatKind, Contact, Content, Delivery, Gif, GifError,
-    GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, PinFor, Quoted,
-    Reaction,
+    GifFailure, GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, PinFor,
+    Quoted, Reaction,
 };
 use crate::paths::AccountDirs;
 use crate::privacy::{self, PrivacyChoice, PrivacyKind};
@@ -1618,6 +1620,7 @@ struct FileSendOptions {
     /// Replace the name and type taken from the path.
     name: Option<String>,
     mime: Option<String>,
+    form: UploadForm,
 }
 
 /// Why a file's task ended without a message.
@@ -8209,6 +8212,7 @@ impl Worker {
                     caption,
                     mentions,
                     quoting,
+                    form,
                 } = *request;
                 self.send_files(
                     chat,
@@ -8219,6 +8223,7 @@ impl Worker {
                         caller: Some(caller),
                         name,
                         mime,
+                        form,
                     },
                     caption,
                     mentions,
@@ -8253,7 +8258,9 @@ impl Worker {
                 path,
                 quoting,
             } => self.send_sticker(chat, path, quoting),
-            Command::SaveSticker { path } => self.favorite_sticker(&path),
+            Command::SaveSticker { path } => {
+                self.favorite_sticker(&path);
+            }
             Command::RemoveRecentSticker { path } => self.remove_recent_sticker(&path),
             Command::ForgetSticker { path } => self.unfavorite_sticker(&path),
             Command::FavoritePushed {
@@ -8266,12 +8273,31 @@ impl Worker {
             Command::FavoritesRecovered { complete } => self.favorites_recovered(complete),
             Command::FirstNamesRecovered { complete } => self.first_names_recovered(complete),
             Command::StarsRecovered { complete } => self.stars_recovered(complete),
-            Command::ImportStickerUrl { url } => {
+            Command::ImportStickerUrl { url, caller } => {
                 let commands = self.commands.clone();
                 let packs = self.packs_dir();
                 tokio::task::spawn_blocking(move || {
-                    let result = super::sticker_import::import_signal_pack(&url, &packs);
-                    let _ = commands.send(Command::StickerPackImported { result });
+                    let result =
+                        super::sticker_import::import_signal_pack(&url, &packs, caller.is_some());
+                    let _ = commands.send(Command::StickerPackImported { result, caller });
+                });
+            }
+            Command::ImportStickerArchive { path, caller } => {
+                let commands = self.commands.clone();
+                let packs = self.packs_dir();
+                tokio::task::spawn_blocking(move || {
+                    let result =
+                        super::sticker_import::import_archive(&path, &packs, caller.is_some());
+                    let _ = commands.send(Command::StickerPackImported { result, caller });
+                });
+            }
+            Command::ConvertLottie { path } => {
+                let (events, waker) = (self.events.clone(), self.waker.clone());
+                let (media, out) = (self.dirs.media_cache_dir(), self.dirs.cache.join("lottie"));
+                tokio::task::spawn_blocking(move || {
+                    let result = lottie_webp::convert(&path, &media, &out);
+                    let _ = events.send(Event::LottieConverted { path, result });
+                    waker.wake();
                 });
             }
             Command::SetProxy(setting) => {
@@ -8666,12 +8692,13 @@ impl Worker {
                 emojis,
                 chat,
                 quoting,
+                caller,
             } => {
                 let commands = self.commands.clone();
                 let dir = self.dirs.sticker_cache_dir().join("made");
                 tokio::task::spawn_blocking(move || {
                     let result = std::fs::read(&source)
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| ImportError::Other(error.to_string()))
                         .and_then(|bytes| {
                             super::sticker_maker::make(&bytes, crop, transparent, &emojis)
                         })
@@ -8686,6 +8713,7 @@ impl Worker {
                         result,
                         chat,
                         quoting,
+                        caller,
                     });
                 });
             }
@@ -8693,16 +8721,8 @@ impl Worker {
                 result,
                 chat,
                 quoting,
-            } => match (result, chat) {
-                (Ok(path), Some(chat)) => self.send_sticker(chat, path, quoting),
-                (Ok(path), None) => {
-                    self.favorite_sticker(&path);
-                    self.emit(Event::Info("Added to favorites".to_owned()));
-                }
-                (Err(error), _) => {
-                    self.emit(Event::Error(format!("Could not make the sticker: {error}")))
-                }
-            },
+                caller,
+            } => self.sticker_made(result, chat, quoting, caller),
             Command::PreparePicturePreview {
                 target,
                 width,
@@ -8759,11 +8779,14 @@ impl Worker {
                         .add_filter("Sticker packs", &["wastickers", "zip"])
                         .pick_file()
                     {
-                        Some(path) => super::sticker_import::import_archive(&path, &packs),
+                        Some(path) => super::sticker_import::import_archive(&path, &packs, false),
                         // Ignore file-picker cancellation.
-                        None => Err(String::new()),
+                        None => Err(ImportError::Other(String::new())),
                     };
-                    let _ = commands.send(Command::StickerPackImported { result });
+                    let _ = commands.send(Command::StickerPackImported {
+                        result,
+                        caller: None,
+                    });
                 });
             }
             Command::SaveContact {
@@ -8893,16 +8916,9 @@ impl Worker {
                     name: full_name,
                 });
             }
-            Command::StickerPackImported { result } => match result {
-                Ok(name) => {
-                    self.emit_stickers();
-                    self.emit(Event::Info(format!("Added sticker pack \"{name}\"")));
-                }
-                Err(error) if error.is_empty() => self.emit_stickers(),
-                Err(error) => {
-                    self.emit(Event::Error(format!("Could not add sticker pack: {error}")))
-                }
-            },
+            Command::StickerPackImported { result, caller } => {
+                self.sticker_pack_imported(result, caller);
+            }
             Command::DeleteStickerPack { dir } => {
                 let root = self.packs_dir();
                 if dir.starts_with(&root) && dir != root && std::fs::remove_dir_all(&dir).is_ok() {
@@ -9132,7 +9148,9 @@ impl Worker {
             Command::StickerPackViewed { result } => {
                 self.emit(Event::StickerPackPreview(result));
             }
-            Command::AddStickerPack { dir, name } => self.add_sticker_pack(&dir, &name),
+            Command::AddStickerPack { dir, name, caller } => {
+                self.add_sticker_pack(&dir, &name, caller);
+            }
             Command::SendStickerPack { chat, dir } => self.send_sticker_pack(chat, dir),
             Command::CreateStickerPack { name } => {
                 match super::sticker_store::create_local_pack(
@@ -12614,9 +12632,34 @@ impl Worker {
                 turn.caller.clone(),
             );
             let asked = turn.caller.is_some();
+            let form = options.form.clone();
             tokio::spawn(async move {
                 let outcome = async {
                     let prepare = async {
+                        match form {
+                            UploadForm::Media => {}
+                            UploadForm::Sticker => {
+                                return prepare_sticker(&client, read_upload(&path).await?).await;
+                            }
+                            UploadForm::Gif {
+                                width,
+                                height,
+                                giphy,
+                            } => {
+                                let bytes = match giphy {
+                                    Some(url) => download_giphy(url).await?,
+                                    None => read_upload(&path).await?,
+                                };
+                                return prepare_gif(
+                                    &client,
+                                    bytes,
+                                    width,
+                                    height,
+                                    Some(&uploading),
+                                )
+                                .await;
+                            }
+                        }
                         let bytes = if asked {
                             read_upload(&path).await?
                         } else {
@@ -12935,7 +12978,9 @@ impl Worker {
                 let bytes = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let prepared = prepare_sticker(&client, bytes).await?;
+                let prepared = prepare_sticker(&client, bytes)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
             .await;
@@ -12987,17 +13032,9 @@ impl Worker {
                 })
                 .await
                 .map_err(|error| error.to_string())??;
-                let mut prepared = prepare_media(&client, bytes, "video/mp4", None, true, None)
+                let prepared = prepare_gif(&client, bytes, gif.width, gif.height, None)
                     .await
                     .map_err(|error| error.to_string())?;
-                if let Content::Video { media, .. } = &mut prepared.content {
-                    media.width = Some(gif.width);
-                    media.height = Some(gif.height);
-                }
-                if let Some(video) = prepared.message.video_message.as_option_mut() {
-                    video.width = Some(gif.width);
-                    video.height = Some(gif.height);
-                }
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
             .await;
@@ -15267,24 +15304,67 @@ async fn prepare_document(
     })
 }
 
+/// Whether a WebP moves, and its size.
+fn sticker_facts(bytes: &[u8]) -> Result<(bool, u32, u32), FileSendError> {
+    let decoder =
+        image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|error| {
+            FileSendError {
+                kind: FileSendKind::Unreadable,
+                message: error.to_string(),
+            }
+        })?;
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    Ok((decoder.has_animation(), width, height))
+}
+
+/// Uploads an MP4 as a GIF of the given size.
+async fn prepare_gif(
+    client: &Client,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    uploading: Option<&Uploading>,
+) -> Result<Prepared, FileSendError> {
+    let mut prepared = prepare_media(client, bytes, "video/mp4", None, true, uploading).await?;
+    if let Content::Video { media, .. } = &mut prepared.content {
+        media.width = Some(width);
+        media.height = Some(height);
+    }
+    if let Some(video) = prepared.message.video_message.as_option_mut() {
+        video.width = Some(width);
+        video.height = Some(height);
+    }
+    Ok(prepared)
+}
+
+/// The MP4 of a GIF found through GIPHY. The error does not hold its address.
+async fn download_giphy(url: String) -> Result<Vec<u8>, FileSendError> {
+    tokio::task::spawn_blocking(move || {
+        crate::proxy::agent()
+            .get(&url)
+            .config()
+            .timeout_global(Some(GIF_TIMEOUT))
+            .build()
+            .call()
+            .and_then(|mut response| response.body_mut().read_to_vec())
+            .map_err(|_| FileSendError {
+                kind: FileSendKind::Upload,
+                message: "The GIF could not be downloaded".to_owned(),
+            })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Uploads a WebP sticker and builds its message without a library builder.
-async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, String> {
+async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, FileSendError> {
     let (animated, width, height) = tokio::task::spawn_blocking({
         let bytes = bytes.clone();
-        move || {
-            let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
-                .map_err(|error| error.to_string())?;
-            let animated = decoder.has_animation();
-            let (width, height) = image::ImageDecoder::dimensions(&decoder);
-            Ok::<_, String>((animated, width, height))
-        }
+        move || sticker_facts(&bytes)
     })
     .await
     .map_err(|error| error.to_string())??;
-    let upload = client
-        .upload(bytes.clone(), MediaType::Sticker, UploadOptions::default())
-        .await
-        .map_err(|error| error.to_string())?;
+    let upload = upload_media(client, bytes.clone(), MediaType::Sticker, None).await?;
     let message = {
         let mut proto = wa::Message::default();
         proto.sticker_message = MessageField::some({
@@ -15338,18 +15418,41 @@ fn percent_encode(text: &str) -> String {
 /// A search result with its still and animated renditions.
 type GifResult = (Gif, Option<String>, Option<(String, &'static str)>);
 
+/// What a status of 400 or more from GIPHY means.
+fn gif_failure(status: u64) -> GifFailure {
+    match status {
+        401 | 403 => GifFailure::BadKey,
+        429 => GifFailure::Limit,
+        _ => GifFailure::Other,
+    }
+}
+
+/// Why a request to GIPHY failed, without the library's own words: they can
+/// hold the address, which has the key and what was looked for.
+fn gif_request_failure(error: &ureq::Error) -> GifError {
+    match error {
+        ureq::Error::StatusCode(code) => {
+            let kind = gif_failure(u64::from(*code));
+            let message = if kind == GifFailure::BadKey {
+                format!("GIPHY rejected the API key (error {code}).")
+            } else {
+                format!("GIPHY request failed (error {code}).")
+            };
+            GifError::new(kind, message)
+        }
+        _ => GifError::new(GifFailure::Offline, "GIPHY request failed."),
+    }
+}
+
 /// Searches GIPHY and downloads result stills. Animated previews are fetched
 /// when their tiles first show. Empty queries list trending GIFs.
 fn search_gifs(query: &str, key: &str, dir: &Path, offset: usize) -> Result<GifPage, GifError> {
-    let plain = |message: String| GifError {
-        message,
-        bad_key: false,
-    };
+    let plain = |message: String| GifError::new(GifFailure::Other, message);
     if key.is_empty() {
-        return Err(GifError {
-            message: "GIF search needs a GIPHY API key.".to_owned(),
-            bad_key: true,
-        });
+        return Err(GifError::new(
+            GifFailure::BadKey,
+            "GIF search needs a GIPHY API key.",
+        ));
     }
     let url = if query.trim().is_empty() {
         format!(
@@ -15371,15 +15474,8 @@ fn search_gifs(query: &str, key: &str, dir: &Path, offset: usize) -> Result<GifP
         Ok(mut response) => response
             .body_mut()
             .read_to_string()
-            .map_err(|error| plain(format!("GIPHY request failed: {error}")))?,
-        // Treat 401 and 403 as API-key failures for the picker.
-        Err(ureq::Error::StatusCode(code @ (401 | 403))) => {
-            return Err(GifError {
-                message: format!("GIPHY rejected the API key (error {code})."),
-                bad_key: true,
-            });
-        }
-        Err(error) => return Err(plain(format!("GIPHY request failed: {error}"))),
+            .map_err(|error| gif_request_failure(&error))?,
+        Err(error) => return Err(gif_request_failure(&error)),
     };
     let json: serde_json::Value = serde_json::from_str(&body)
         .map_err(|error| plain(format!("Invalid GIPHY response: {error}")))?;
@@ -15388,10 +15484,10 @@ fn search_gifs(query: &str, key: &str, dir: &Path, offset: usize) -> Result<GifP
             .as_u64()
             .filter(|status| *status >= 400)
     {
-        return Err(GifError {
-            message: format!("GIPHY: {message}"),
-            bad_key: status == 401 || status == 403,
-        });
+        return Err(GifError::new(
+            gif_failure(status),
+            format!("GIPHY: {message}"),
+        ));
     }
     let data = json["data"]
         .as_array()
@@ -26710,6 +26806,7 @@ mod receipt_tests {
                     result: Ok("/fixture/made-sticker.webp".into()),
                     chat: Some(PEER.into()),
                     quoting: quoting.clone(),
+                    caller: None,
                 },
                 Unsent::Sticker,
             ),
@@ -29186,7 +29283,50 @@ mod upload_tests {
             caption: None,
             mentions: Vec::new(),
             quoting: None,
+            form: UploadForm::Media,
         }
+    }
+
+    /// Stickers and GIFs go through the same door as files.
+    #[tokio::test]
+    async fn a_sticker_or_a_gif_is_refused_as_a_file_is() {
+        let gif = UploadForm::Gif {
+            width: 200,
+            height: 100,
+            giphy: Some("https://media.example/cats.mp4".into()),
+        };
+        for form in [UploadForm::Sticker, gif] {
+            let (mut worker, events, _commands, _wa) = worker();
+            events.try_iter().for_each(drop);
+            let request = UploadRequest { form, ..request() };
+            assert!(!format!("{request:?}").contains("cats"));
+            worker
+                .handle_command(Command::SendUpload(Box::new(request)))
+                .await;
+            let refused = UploadFailure::Refused(Refusal::Offline);
+            assert_eq!(outcomes(&events), [UploadResult::Failed(refused)]);
+        }
+    }
+
+    #[test]
+    fn a_sticker_that_is_no_webp_is_unreadable() {
+        let error = sticker_facts(b"not a picture").expect_err("no WebP");
+        assert_eq!(error.kind, FileSendKind::Unreadable);
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(&[0u8; 4 * 6], 3, 2, image::ExtendedColorType::Rgba8)
+            .expect("encodes");
+        assert_eq!(sticker_facts(&webp).ok(), Some((false, 3, 2)));
+    }
+
+    #[tokio::test]
+    async fn a_giphy_download_that_fails_does_not_tell_its_address() {
+        // Nothing listens on port 1.
+        let error = download_giphy("http://127.0.0.1:1/cats.mp4".to_owned())
+            .await
+            .expect_err("no server");
+        assert_eq!(error.kind, FileSendKind::Upload);
+        assert!(!error.message.contains("cats") && !error.message.contains("127"));
     }
 
     /// The outcomes among `events`, which must hold no refusal or error beside them.
@@ -30722,7 +30862,27 @@ fn gif_next_offset(query: &str, offset: usize, count: usize, total: Option<u64>)
 
 #[cfg(test)]
 mod gif_pagination_tests {
-    use super::gif_next_offset;
+    use super::{GifFailure, gif_failure, gif_next_offset, gif_request_failure, search_gifs};
+
+    #[test]
+    fn failures_have_a_kind_and_tell_nothing_of_the_request() {
+        assert_eq!(gif_failure(401), GifFailure::BadKey);
+        assert_eq!(gif_failure(403), GifFailure::BadKey);
+        assert_eq!(gif_failure(429), GifFailure::Limit);
+        assert_eq!(gif_failure(500), GifFailure::Other);
+        let limit = gif_request_failure(&ureq::Error::StatusCode(429));
+        assert_eq!((limit.kind, limit.bad_key), (GifFailure::Limit, false));
+        let rejected = gif_request_failure(&ureq::Error::StatusCode(403));
+        assert!(rejected.bad_key);
+        assert_eq!(rejected.message, "GIPHY rejected the API key (error 403).");
+        let address = "https://api.giphy.com/v1/gifs/search?api_key=secret&q=cats";
+        let offline = gif_request_failure(&ureq::Error::BadUri(address.to_owned()));
+        assert_eq!(offline.kind, GifFailure::Offline);
+        assert!(!offline.message.contains("secret") && !offline.message.contains("cats"));
+        let none = search_gifs("cats", "", std::path::Path::new("unused"), 0);
+        assert_eq!(none.expect_err("no key").kind, GifFailure::BadKey);
+    }
+
     #[test]
     fn pages_use_raw_counts_and_stop_at_the_end_or_api_limit() {
         assert_eq!(gif_next_offset("cats", 24, 24, Some(60)), Some(48));
