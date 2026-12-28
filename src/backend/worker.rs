@@ -1200,6 +1200,9 @@ pub async fn run(
         older_ids_match: false,
         interactive_sending: HashMap::new(),
         awaiting_ack: HashMap::new(),
+        unconfirmed: HashMap::new(),
+        link_drops: 0,
+        watched: 0,
         outbox_sending: None,
         #[cfg(test)]
         link_up_for_tests: None,
@@ -1725,6 +1728,12 @@ struct Worker {
     /// whose first ack's server time replaces their local stamp, and direct
     /// disappearing-timer changes, which are written only once accepted.
     awaiting_ack: HashMap<String, AwaitingAck>,
+    /// Our messages WhatsApp has not answered for, by id: a link that drops may have lost them.
+    unconfirmed: HashMap<String, outbox::Unconfirmed>,
+    /// How often the link has dropped.
+    link_drops: u64,
+    /// How many messages have been watched, which is their order.
+    watched: u64,
     /// The queued message in flight; the next waits for its `Command::Sent`.
     outbox_sending: Option<(ChatId, String)>,
     /// Tests: whether the link counts as up, and what the drain sent.
@@ -2689,6 +2698,8 @@ impl Worker {
         if ack.class.as_deref() != Some("message") {
             return;
         }
+        // Accepted or refused, it has arrived.
+        self.unconfirmed.remove(&ack.id);
         match self.awaiting_ack.get(&ack.id).cloned() {
             Some(AwaitingAck::Message(chat)) => self.place_sent_message(chat, ack),
             Some(AwaitingAck::Timer(_)) => self.settle_timer_ack(ack),
@@ -2748,7 +2759,11 @@ impl Worker {
                     blocks_changed |= self.blocklist.ids.take().is_some();
                 }
             }
+            let dropped = self.status.is_connected();
             self.status = status.clone();
+            if dropped {
+                self.link_dropped();
+            }
             self.emit(Event::Link(status));
             if blocks_changed {
                 self.publish_blocklist(None);
@@ -3805,6 +3820,7 @@ impl Worker {
         // Acks belong to the session that sent; the next one never answers.
         self.clear_timer_saving();
         self.awaiting_ack.clear();
+        self.unconfirmed.clear();
         self.early_acks.clear();
         if let Some(handle) = self.handle.take()
             && tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
@@ -5120,6 +5136,7 @@ impl Worker {
         // cannot clear the saving state itself, so the interface drops that
         // with the rest of the account's state on logout.
         self.awaiting_ack.clear();
+        self.unconfirmed.clear();
         self.early_acks.clear();
         self.account_session = self.account_session.wrapping_add(1);
         self.group_pictures_sent.clear();
@@ -6439,6 +6456,7 @@ impl Worker {
                 message.id.clone(),
                 AwaitingAck::Message(message.chat.clone()),
             );
+            self.watch_for_answer(&message.chat, &message.id);
         }
         self.retire_local_call_twins(&message);
         if existing
@@ -9603,6 +9621,7 @@ impl Worker {
                     .set_status(&chat, &id, status, crate::util::now());
                 self.emit_message(&chat, &id);
                 self.emit_chat(&chat);
+                self.written(&id, error.is_none());
                 self.advance_serial_forward(&id);
                 self.advance_outbox(&id);
                 if let Some(error) = error {
@@ -21969,6 +21988,9 @@ mod receipt_tests {
             older_ids_match: false,
             interactive_sending: HashMap::new(),
             awaiting_ack: HashMap::new(),
+            unconfirmed: HashMap::new(),
+            link_drops: 0,
+            watched: 0,
             outbox_sending: None,
             #[cfg(test)]
             link_up_for_tests: None,

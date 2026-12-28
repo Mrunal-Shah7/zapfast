@@ -46,6 +46,33 @@ impl Archive {
         Ok(())
     }
 
+    /// Puts a message that was sent, but may not have arrived, back at the front of the queue, and marks
+    /// it as waiting.
+    pub fn requeue_outgoing(
+        &self,
+        chat: &str,
+        id: &str,
+        expiration: Option<u32>,
+        at: i64,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO outbox (seq, chat, id, expiration, queued_at)
+             VALUES ((SELECT COALESCE(MIN(seq), 1) - 1 FROM outbox), ?1, ?2, ?3, ?4)",
+            params![chat, id, expiration, at],
+        )?;
+        // `set_status` only goes forward.
+        self.connection.execute(
+            "UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND status = ?4",
+            params![
+                chat,
+                id,
+                super::status_rank(crate::model::Delivery::Pending),
+                super::status_rank(crate::model::Delivery::Sent)
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Every waiting message, oldest first.
     pub fn outbox(&self) -> Result<Vec<OutboxRow>> {
         let mut statement = self
