@@ -4899,6 +4899,9 @@ impl App {
                     }
                 }
             }
+            // Only for requests with a caller, and for a reader that cannot
+            // draw Lottie: the window makes neither.
+            Event::StickerResult { .. } | Event::LottieConverted { .. } => {}
             Event::StickerPackPreview(result) => {
                 self.sticker_preview_pending = false;
                 match result {
@@ -8875,7 +8878,8 @@ impl App {
             Action::ImportStickerUrl(url) => {
                 self.sticker_import_pending = true;
                 self.sticker_link.clear();
-                self.backend.send(Command::ImportStickerUrl { url });
+                self.backend
+                    .send(Command::ImportStickerUrl { url, caller: None });
             }
             Action::PickStickerArchive => {
                 self.sticker_import_pending = true;
@@ -8922,6 +8926,7 @@ impl App {
                         emojis: crate::sticker_meta::clean_emojis(&draft.emojis),
                         chat,
                         quoting,
+                        caller: None,
                     });
                 }
                 self.dialog = None;
@@ -8931,6 +8936,7 @@ impl App {
                     self.backend.send(Command::AddStickerPack {
                         dir: pack.dir.clone(),
                         name: pack.name.clone(),
+                        caller: None,
                     });
                 }
                 self.dialog = None;
@@ -12874,6 +12880,7 @@ mod tests {
                 results: Err(GifError {
                     message: "offline".into(),
                     bad_key: false,
+                    kind: crate::model::GifFailure::Other,
                 }),
             },
             true,
@@ -14687,6 +14694,7 @@ mod tests {
         app.gif_error = Some(GifError {
             message: "stale".into(),
             bad_key: false,
+            kind: crate::model::GifFailure::Other,
         });
         events
             .send(Event::Gifs {

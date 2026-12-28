@@ -2493,9 +2493,30 @@ impl ComposerFormat {
 /// GIF search failure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GifError {
+    /// Holds neither the key nor what was looked for.
     pub message: String,
-    /// GIPHY rejected the API key.
+    /// GIPHY rejected the API key: `kind` is `BadKey`.
     pub bad_key: bool,
+    pub kind: GifFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GifFailure {
+    BadKey,
+    /// The key has had its share of searches for now.
+    Limit,
+    Offline,
+    Other,
+}
+
+impl GifError {
+    pub fn new(kind: GifFailure, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            bad_key: kind == GifFailure::BadKey,
+            kind,
+        }
+    }
 }
 
 /// One page from GIPHY, with an offset based on all returned API entries.
