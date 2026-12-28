@@ -4093,7 +4093,9 @@ impl App {
                     self.chat_search_selected = None;
                 }
             }
-            Event::SearchHits { query, messages } => {
+            Event::SearchHits {
+                query, messages, ..
+            } => {
                 if query == self.search.trim() {
                     // Locked chats' messages stay out of plain search.
                     self.search_hits = messages
@@ -5653,7 +5655,11 @@ impl App {
         if query.is_empty() || self.locked_folder_open() || self.secret_code_matched() {
             return;
         }
-        self.backend.send(Command::SearchMessages { query });
+        self.backend.send(Command::SearchMessages {
+            query,
+            scope: crate::model::SearchScope::All,
+            broadcasts: true,
+        });
     }
 
     /// Asks for the open chat's matches, for the query and day in force.
@@ -23732,7 +23738,7 @@ mod tests {
         app.tick(&ctx);
         let queries: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                Command::SearchMessages { query } => Some(query),
+                Command::SearchMessages { query, .. } => Some(query),
                 _ => None,
             })
             .collect();
@@ -23759,7 +23765,10 @@ mod tests {
             &mut app,
             Event::SearchHits {
                 query: "a".into(),
+                scope: crate::model::SearchScope::All,
+                broadcasts: true,
                 messages: Vec::new(),
+                truncated: false,
             },
         );
         assert_eq!(
@@ -23771,7 +23780,7 @@ mod tests {
         app.tick(&ctx);
         let queries: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
             .filter_map(|command| match command {
-                Command::SearchMessages { query } => Some(query),
+                Command::SearchMessages { query, .. } => Some(query),
                 _ => None,
             })
             .collect();

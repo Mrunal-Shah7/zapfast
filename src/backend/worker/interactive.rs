@@ -1134,7 +1134,11 @@ mod tests {
             Content::Unsupported { .. }
         ));
         assert_eq!(
-            worker.archive.search_messages("Collect", 10).unwrap().len(),
+            worker
+                .archive
+                .search_messages("Collect", crate::model::SearchScope::All, true, 10)
+                .unwrap()
+                .len(),
             1
         );
         assert_eq!(

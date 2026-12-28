@@ -1314,6 +1314,18 @@ pub enum GalleryKind {
     Video,
 }
 
+/// Which messages a search of the whole archive looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchScope {
+    /// Every kind.
+    All,
+    /// Pictures and videos, GIFs and round videos among them.
+    Media,
+    /// Texts that hold a web link.
+    Links,
+    Documents,
+}
+
 impl Content {
     /// Whether a live location sent at `sent` has stopped by `now`: its
     /// sender ended it, or it has outlived the longest share.
