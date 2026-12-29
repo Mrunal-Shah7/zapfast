@@ -44,6 +44,7 @@ mod bot_replies;
 mod calls;
 mod channel_pictures;
 mod chat_export;
+mod contact_cards;
 mod contact_names;
 mod device_store;
 mod disappearing;
@@ -1116,6 +1117,7 @@ pub async fn run(
         blocklist: Default::default(),
         message_removals_in_flight: HashSet::new(),
         contact_generation: 0,
+        pending_contacts: HashMap::new(),
         privacy_retry: Instant::now(),
         star_generation: HashMap::new(),
         star_session: 0,
@@ -1715,6 +1717,8 @@ struct Worker {
     /// Serializes requests for one message, including across privacy-id mapping.
     message_removals_in_flight: HashSet<(ChatId, String)>,
     contact_generation: u64,
+    /// Contacts whose numbers are being checked before they are sent.
+    pending_contacts: HashMap<(ChatId, String), contact_cards::PendingContact>,
     privacy_retry: Instant,
     /// Latest star or unstar attempt per message. A finished request whose
     /// generation is older than this is dropped.
@@ -5108,6 +5112,7 @@ impl Worker {
     async fn on_logged_out(&mut self) {
         self.stop_chat_export().await;
         self.contact_generation = self.contact_generation.wrapping_add(1);
+        self.pending_contacts.clear();
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
         self.message_removals_in_flight.clear();
         self.send_turns.clear();
@@ -7709,6 +7714,7 @@ impl Worker {
             | Command::SendSticker { chat, .. }
             | Command::SendGif { chat, .. }
             | Command::SendLocation { chat, .. }
+            | Command::SendContact { chat, .. }
             | Command::CreatePoll { chat, .. } => Some(chat),
             Command::SendUpload(request) => Some(&request.chat),
             // A batch goes to every recipient or to none of them.
@@ -7748,6 +7754,13 @@ impl Worker {
             } = command
             {
                 self.refuse(chat, quoting, Unsent::Text(text), Refusal::ReadOnly);
+                return;
+            }
+            if matches!(
+                &command,
+                Command::SendLocation { .. } | Command::SendContact { .. }
+            ) {
+                self.refuse_unwritable(command);
                 return;
             }
             let asked = match &command {
@@ -7815,6 +7828,7 @@ impl Worker {
             }
             Command::LoadCallLog => self.emit_call_log(),
             Command::RefreshPoll { chat, message } => self.refresh_poll(chat, message),
+            Command::RetryPoll { chat, message } => self.retry_poll(chat, message),
             Command::PollHistoryFailed {
                 chat,
                 message,
@@ -7858,6 +7872,15 @@ impl Worker {
                 longitude,
                 quoting,
             } => self.send_location(chat, latitude, longitude, quoting),
+            Command::SendContact {
+                chat,
+                name,
+                numbers,
+                quoting,
+            } => self.send_contact(chat, name, numbers, quoting),
+            Command::ContactCardChecked { chat, id, accounts } => {
+                self.contact_card_checked(chat, id, accounts);
+            }
             Command::ReplyInteractive {
                 chat,
                 message,
@@ -22083,6 +22106,7 @@ mod receipt_tests {
             blocklist: Default::default(),
             message_removals_in_flight: HashSet::new(),
             contact_generation: 0,
+            pending_contacts: HashMap::new(),
             privacy_retry: Instant::now(),
             star_generation: HashMap::new(),
             star_session: 0,

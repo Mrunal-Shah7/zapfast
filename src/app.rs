@@ -5821,7 +5821,7 @@ impl App {
                 );
                 self.restore_text(&chat, caption.unwrap_or_default());
             }
-            Unsent::Sticker | Unsent::Gif => {}
+            Unsent::Contact { .. } | Unsent::Sticker | Unsent::Gif => {}
         }
         let message = match reason {
             Refusal::Blocked => {
@@ -5841,6 +5841,9 @@ impl App {
             ),
             Refusal::ReadOnly => {
                 crate::i18n::gettext(self.locale, "This conversation is read-only in ZapFast")
+            }
+            Refusal::Invalid => {
+                crate::i18n::gettext(self.locale, "Contact not sent: it has no name or number.")
             }
         };
         self.toast_error(message.into_owned());

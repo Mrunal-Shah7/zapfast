@@ -286,6 +286,13 @@ pub enum Command {
         chat: ChatId,
         message: String,
     },
+    /// Asks the phone for a poll's earlier votes now, though a failed request
+    /// waits for its time. For the owner's own tap: [`Command::RefreshPoll`]
+    /// keeps to the wait.
+    RetryPoll {
+        chat: ChatId,
+        message: String,
+    },
     PollHistoryFailed {
         chat: ChatId,
         message: String,
@@ -334,6 +341,20 @@ pub enum Command {
         latitude: f64,
         longitude: f64,
         quoting: Option<crate::model::ReplyTarget>,
+    },
+    /// Sends a contact with its telephone numbers, in the order given. One
+    /// written with `+` names its WhatsApp account when it has one.
+    SendContact {
+        chat: ChatId,
+        name: String,
+        numbers: Vec<String>,
+        quoting: Option<crate::model::ReplyTarget>,
+    },
+    /// Which of a contact's numbers have an account, one answer for each.
+    ContactCardChecked {
+        chat: ChatId,
+        id: String,
+        accounts: Vec<Option<String>>,
     },
     ReplyInteractive {
         chat: ChatId,
@@ -2020,6 +2041,8 @@ pub enum Refusal {
     /// The chat cannot be written to: only admins send, the group was left,
     /// or it is a broadcast list.
     ReadOnly,
+    /// A contact without a name or a number, or with too many numbers.
+    Invalid,
 }
 
 /// The content of a refused send.
@@ -2031,6 +2054,10 @@ pub enum Unsent {
     Location {
         latitude: f64,
         longitude: f64,
+    },
+    /// Its numbers are left out: only what it was is said.
+    Contact {
+        name: String,
     },
     Voice(Vec<f32>),
     Files {

@@ -161,6 +161,16 @@ impl Worker {
         self.pump_poll_history();
     }
 
+    pub(super) fn retry_poll(&mut self, chat: ChatId, id: String) {
+        if self.archive.has_poll_history(&chat, &id).unwrap_or(false) {
+            self.poll_history.finish(&chat, &id);
+        } else {
+            self.poll_history.retry(&chat, &id, Instant::now());
+        }
+        self.emit_message(&chat, &id);
+        self.pump_poll_history();
+    }
+
     pub(super) fn pump_poll_history(&mut self) {
         let now = Instant::now();
         if let Some((chat, id)) = self.poll_history.expire(now) {
