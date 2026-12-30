@@ -39,6 +39,19 @@ impl Requests {
         self.queue.push_back((key, now));
     }
 
+    /// [`Self::request`] for the owner's own tap: a poll that waits after a
+    /// failure is due now. The next failure still makes it wait longer.
+    pub fn retry(&mut self, chat: &str, poll: &str, now: Instant) {
+        let waiting = self
+            .queue
+            .iter_mut()
+            .find(|((c, p), _)| c == chat && p == poll);
+        match waiting {
+            Some((_, due)) => *due = now,
+            None => self.request(chat, poll, now),
+        }
+    }
+
     /// Whether a phone-history request is on its way right now. The phone
     /// answers one at a time, so anything else that asks for history has to
     /// wait for this one, not only for the ones the reader asked for.
@@ -152,5 +165,49 @@ mod tests {
         requests.finish("chat", "one");
         assert_eq!(requests.state("chat", "one"), (false, true, false));
         assert!(requests.next(now + Duration::from_secs(1000)).is_none());
+    }
+
+    fn poll(id: &str) -> Option<Key> {
+        Some(("chat".into(), id.into()))
+    }
+
+    #[test]
+    fn retry_makes_a_waiting_poll_due_now() {
+        let mut requests = Requests::default();
+        let now = Instant::now();
+        requests.request("chat", "one", now);
+        assert_eq!(requests.next(now), poll("one"));
+        requests.fail("chat", "one", now, now);
+        // An automatic refresh does not shorten the wait; the owner's tap does.
+        requests.request("chat", "one", now);
+        assert!(requests.next(now).is_none());
+        requests.retry("chat", "one", now);
+        assert_eq!(requests.next(now), poll("one"));
+        // The second failure waits twice as long as the first.
+        requests.fail("chat", "one", now, now);
+        assert!(requests.next(now + Duration::from_secs(59)).is_none());
+        assert_eq!(requests.next(now + Duration::from_secs(60)), poll("one"));
+    }
+
+    #[test]
+    fn retry_leaves_the_active_request() {
+        let mut requests = Requests::default();
+        let now = Instant::now();
+        requests.request("chat", "one", now);
+        assert_eq!(requests.next(now), poll("one"));
+        requests.retry("chat", "one", now + Duration::from_secs(1));
+        requests.finish("chat", "one");
+        assert!(requests.next(now + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn retry_queues_an_unknown_poll() {
+        let mut requests = Requests::default();
+        let now = Instant::now();
+        requests.retry("chat", "one", now);
+        requests.retry("chat", "one", now);
+        assert_eq!(requests.next(now), poll("one"));
+        requests.finish("chat", "one");
+        assert!(requests.next(now).is_none());
     }
 }

@@ -87,6 +87,7 @@ pub mod ui;
 #[cfg(feature = "desktop")]
 pub mod updates;
 pub mod util;
+pub mod vcard;
 pub mod video;
 pub mod video_rate;
 pub mod voice;
