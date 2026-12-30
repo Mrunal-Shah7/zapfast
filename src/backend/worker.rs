@@ -45,8 +45,10 @@ mod bot_replies;
 mod calls;
 mod channel_pictures;
 mod chat_export;
+pub mod chat_lock;
 mod contact_cards;
 mod contact_names;
+mod default_timer;
 mod device_store;
 mod disappearing;
 mod download_folders;
@@ -1123,6 +1125,7 @@ pub async fn run(
         pending_contacts: HashMap::new(),
         privacy_retry: Instant::now(),
         star_generation: HashMap::new(),
+        lock_generation: HashMap::new(),
         star_session: 0,
         archive_requests: HashMap::new(),
         archive_sequence: 0,
@@ -1726,6 +1729,8 @@ struct Worker {
     /// Latest star or unstar attempt per message. A finished request whose
     /// generation is older than this is dropped.
     star_generation: HashMap<(String, String), u64>,
+    /// The newest `LockChat` of each chat.
+    lock_generation: HashMap<ChatId, u64>,
     /// The account the star requests in flight belong to. A task that keeps
     /// the client of the account that left can finish after the next one has
     /// linked, and the per-message generations start over there, so the
@@ -3804,10 +3809,7 @@ impl Worker {
         self.reveal_private_content();
         if !self.privacy_warned {
             self.privacy_warned = true;
-            self.emit(Event::Info(
-                "Couldn't confirm which chats are locked on your phone yet. Chats locked there may appear until they sync."
-                    .to_owned(),
-            ));
+            self.emit(Event::Info(super::LOCKS_UNCONFIRMED.to_owned()));
         }
     }
 
@@ -4558,6 +4560,7 @@ impl Worker {
                 self.remember_identity(pn, lid, name);
                 self.set_status(LinkStatus::Connected);
                 self.fetch_blocklist();
+                self.read_default_timer();
                 self.drain_outbox();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
@@ -4999,22 +5002,8 @@ impl Worker {
                 let id = self.canonical(&update.from);
                 let timestamp = update.setting_timestamp.timestamp();
                 if self.is_me(&id) {
-                    let stored = self
-                        .archive
-                        .meta("default_ephemeral_setting_timestamp")
-                        .ok()
-                        .flatten()
-                        .and_then(|value| value.parse::<i64>().ok())
-                        .unwrap_or_default();
-                    if timestamp >= stored {
-                        let _ = self
-                            .archive
-                            .set_meta("default_ephemeral_expiration", &update.duration.to_string());
-                        let _ = self.archive.set_meta(
-                            "default_ephemeral_setting_timestamp",
-                            &timestamp.to_string(),
-                        );
-                    }
+                    self.store_default_timer((update.duration, timestamp));
+                    self.emit_default_timer();
                 }
             }
             E::PictureUpdate(update) => {
@@ -5185,6 +5174,7 @@ impl Worker {
         // finishes after logout must not write the next account, whose
         // generations start over.
         self.star_generation.clear();
+        self.lock_generation.clear();
         self.archive_requests.clear();
         self.pin_generation.clear();
         self.reaction_attempts.clear();
@@ -9588,6 +9578,16 @@ impl Worker {
                     .map_err(|error| error.to_string())
                 });
             }
+            Command::LockChat { chat, locked } => self.lock_chat(chat, locked),
+            Command::LockSent { attempt, accepted } => self.lock_sent(attempt, accepted),
+            Command::LockLate { attempt } => self.lock_late(attempt),
+            Command::SetDefaultTimer { seconds } => self.set_default_timer(seconds),
+            Command::DefaultTimerSet {
+                seconds,
+                session,
+                saved,
+            } => self.default_timer_set(seconds, session, saved),
+            Command::DefaultTimerRead { session, value } => self.default_timer_read(session, value),
             Command::PairWithPhone(phone) => {
                 let Some(client) = self.client.clone() else {
                     self.emit(Event::Error("Not connected to WhatsApp yet".to_owned()));
@@ -10097,7 +10097,10 @@ impl Worker {
         // A timer has its own saving state, so a rename in flight and a timer
         // change no longer clear each other.
         match &edit {
-            GroupEdit::Timer(_) => self.timer_saving(&chat, false),
+            GroupEdit::Timer(_) => {
+                self.timer_saving(&chat, false);
+                self.timer_answer(&chat, result.err().map(disappearing::group_failure));
+            }
             GroupEdit::Name(_) | GroupEdit::Description(_) | GroupEdit::Picture { .. } => self
                 .emit(Event::GroupSaving {
                     chat: chat.clone(),
@@ -22356,6 +22359,7 @@ mod receipt_tests {
             pending_contacts: HashMap::new(),
             privacy_retry: Instant::now(),
             star_generation: HashMap::new(),
+            lock_generation: HashMap::new(),
             star_session: 0,
             archive_requests: HashMap::new(),
             archive_sequence: 0,

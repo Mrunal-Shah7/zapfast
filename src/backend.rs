@@ -23,6 +23,7 @@ pub(crate) mod sticker_import;
 mod sticker_maker;
 pub(crate) mod sticker_store;
 mod worker;
+pub use worker::chat_lock::LockAttempt;
 pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
 
 /// Result of a deletion request, without protocol errors crossing the bridge.
@@ -695,6 +696,38 @@ pub enum Command {
     SetMuted(ChatId, Option<i64>),
     /// Locks or unlocks a chat (the locked folder).
     SetLocked(ChatId, bool),
+    /// Locks or unlocks a chat and tells how it ended, with
+    /// `Event::LockAnswer`. For the Android app.
+    LockChat {
+        chat: ChatId,
+        locked: bool,
+    },
+    /// Internal: WhatsApp took a lock, or did not in time.
+    LockSent {
+        attempt: LockAttempt,
+        accepted: bool,
+    },
+    /// Internal: WhatsApp took a lock after it was given up.
+    LockLate {
+        attempt: LockAttempt,
+    },
+    /// Sets the account's timer for new one-to-one chats; answered by
+    /// `Event::DefaultTimerSaved` or `Event::DefaultTimerFailed`.
+    SetDefaultTimer {
+        seconds: u32,
+    },
+    /// Internal: WhatsApp answered `SetDefaultTimer`.
+    DefaultTimerSet {
+        seconds: u32,
+        session: u64,
+        saved: bool,
+    },
+    /// Internal: the account's default timer and when it was set, as WhatsApp
+    /// has it; `None` when it did not say.
+    DefaultTimerRead {
+        session: u64,
+        value: Option<(u32, i64)>,
+    },
     /// Creates a label; the worker owns the clock for its id.
     CreateLabel {
         name: String,
@@ -2013,6 +2046,47 @@ pub enum Event {
         chat: ChatId,
         saving: bool,
     },
+    /// What became of a disappearing-timer change; `None` when WhatsApp took
+    /// it. One for each change, under each id the chat has.
+    TimerAnswer {
+        chat: ChatId,
+        failure: Option<TimerFailure>,
+    },
+    /// What became of `Command::LockChat`.
+    LockAnswer {
+        chat: ChatId,
+        locked: bool,
+        outcome: LockOutcome,
+    },
+    /// The account's timer for new one-to-one chats; `None` until known.
+    DefaultTimer {
+        seconds: Option<u32>,
+    },
+    DefaultTimerSaved {
+        seconds: u32,
+    },
+    DefaultTimerFailed {
+        offline: bool,
+    },
+}
+
+/// The notice for chats shown before their locks are known.
+pub const LOCKS_UNCONFIRMED: &str = "Couldn't confirm which chats are locked on your phone yet. Chats locked there may appear until they sync.";
+
+/// How locking or unlocking a chat ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockOutcome {
+    Accepted,
+    Refused,
+    Offline,
+}
+
+/// Why a chat's disappearing timer did not change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerFailure {
+    Offline,
+    NotAdmin,
+    Refused,
 }
 
 /// A change to a group's info, as sent to WhatsApp.
