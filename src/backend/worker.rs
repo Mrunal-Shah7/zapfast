@@ -38,6 +38,7 @@ use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::buffa::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
 
+mod about;
 mod archive_chats;
 mod blocking;
 mod bot_replies;
@@ -70,7 +71,7 @@ mod stickers;
 mod write_batching;
 
 use super::{
-    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn,
+    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SaveFailure, SendTurn,
     StickerFailure, StickerResult, Unsent, UploadFailure, UploadForm, UploadRequest, UploadResult,
     Waker, read_sync::ReadSync, sticker_import::ImportError,
 };
@@ -2291,6 +2292,7 @@ impl Worker {
                     | Event::MessageUpdated(_)
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
+                    | Event::About { .. }
                     | Event::SearchHits { .. }
                     | Event::Labels(_)
                     | Event::Typing { .. }
@@ -7682,6 +7684,10 @@ impl Worker {
     ) {
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&id)) else {
             self.emit(Event::Error("Not connected to WhatsApp".to_owned()));
+            self.emit(Event::ContactSaveFinished {
+                id,
+                failure: Some(SaveFailure::Offline),
+            });
             return;
         };
         let commands = self.commands.clone();
@@ -8832,6 +8838,10 @@ impl Worker {
                 }
                 if let Some(error) = error {
                     self.emit(Event::Error(format!("Could not save contact: {error}")));
+                    self.emit(Event::ContactSaveFinished {
+                        id,
+                        failure: Some(SaveFailure::Refused),
+                    });
                     return;
                 }
                 let contact = Contact {
@@ -8848,7 +8858,14 @@ impl Worker {
                 self.emit(Event::Contacts(vec![stored]));
                 self.emit(Event::Info(format!("Added {name} to contacts")));
                 self.emit_chat(&id);
+                self.emit(Event::ContactSaveFinished { id, failure: None });
             }
+            Command::FetchAbout { id } => self.fetch_about(id),
+            Command::AboutFetched {
+                generation,
+                id,
+                about,
+            } => self.about_fetched(generation, id, about),
             Command::NewContact {
                 request,
                 phone,

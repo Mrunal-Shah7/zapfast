@@ -505,6 +505,16 @@ pub enum Command {
         id: String,
         full: bool,
     },
+    /// Asks WhatsApp for one person's About; answered by `Event::About`.
+    FetchAbout {
+        id: String,
+    },
+    /// Internal About result.
+    AboutFetched {
+        generation: u64,
+        id: String,
+        about: Option<String>,
+    },
     /// Loads archived messages from `id` through the current page.
     LoadUntil {
         chat: ChatId,
@@ -1434,6 +1444,14 @@ pub enum Command {
     },
 }
 
+/// Why a contact was not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveFailure {
+    Offline,
+    /// WhatsApp did not take it.
+    Refused,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Blocklist {
@@ -1656,6 +1674,18 @@ pub enum Event {
         id: String,
         full: bool,
         path: Option<PathBuf>,
+    },
+    /// A person's About, or `None` when they have none or hide it, the request
+    /// failed or there is no connection. It is not stored.
+    About {
+        id: String,
+        about: Option<String>,
+    },
+    /// What became of a `Command::SaveContact`. On success it comes after the
+    /// contact itself.
+    ContactSaveFinished {
+        id: String,
+        failure: Option<SaveFailure>,
     },
     MessageDeleted {
         chat: ChatId,
