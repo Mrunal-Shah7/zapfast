@@ -10,7 +10,7 @@
 //! picked photo, and tells the window.
 
 use super::*;
-use crate::backend::CreatedGroup;
+use crate::backend::{CreatedGroup, NewGroupSettings};
 use crate::new_group::CreateFailure;
 use whatsapp_rust::{GroupCreateOptions, GroupError, GroupParticipant, GroupParticipantOptions};
 
@@ -46,6 +46,7 @@ impl Worker {
         subject: String,
         members: Vec<ChatId>,
         picture: Option<PathBuf>,
+        chosen: NewGroupSettings,
     ) {
         let subject = subject.trim().to_owned();
         let mut picked: Vec<ChatId> = Vec::new();
@@ -84,8 +85,7 @@ impl Worker {
         let commands = self.commands.clone();
         let waker = self.waker.clone();
         tokio::spawn(async move {
-            let options = GroupCreateOptions::new(subject.clone())
-                .with_participants(jids.into_iter().map(GroupParticipantOptions::new).collect());
+            let options = create_options(&subject, jids, chosen);
             let result = match client.groups().create_group(options).await {
                 Ok(created) => {
                     let jid = created.metadata.id.clone();
@@ -103,6 +103,11 @@ impl Worker {
                         // The creator is an admin whatever the answer says.
                         settings.admins.extend(me.iter().cloned());
                     }
+                    if settings.creator.is_none() {
+                        settings.creator = me.first().cloned();
+                    }
+                    let created_at = settings.created_at.unwrap_or_else(crate::util::now);
+                    settings.created_at = Some(created_at);
                     let unadded = if confirmed {
                         crate::new_group::unadded(&picked, &participants)
                     } else {
@@ -121,10 +126,12 @@ impl Worker {
                         info_locked: metadata.is_locked,
                         read_only: metadata.is_announcement && !admin,
                         settings,
-                        created_at: metadata
-                            .creation_time
-                            .and_then(|at| i64::try_from(at).ok())
-                            .unwrap_or_else(crate::util::now),
+                        created_at,
+                        expiration: match metadata.ephemeral {
+                            Some(timer) => timer.expiration.unwrap_or(0),
+                            None if confirmed => 0,
+                            None => chosen.expiration,
+                        },
                         unadded,
                     })
                 }
@@ -178,12 +185,22 @@ impl Worker {
             .set_group_rights(&chat, group.info_locked, group.admin);
         let _ = self.archive.set_group_settings(&chat, &group.settings);
         let _ = self.archive.set_group_description(&chat, "");
+        let _ = self
+            .archive
+            .set_ephemeral(&chat, group.expiration, group.created_at);
         let _ = self.archive.touch_activity(&chat, group.created_at);
         self.emit_chat(&chat);
         if let Some(path) = picture {
             match std::fs::read(&path) {
                 Ok(jpeg) => self.set_group_picture(chat.clone(), Some(jpeg)),
-                Err(_) => log::warn!("could not read a new group's photo"),
+                Err(_) => {
+                    log::warn!("could not read a new group's photo");
+                    self.group_changed(
+                        chat.clone(),
+                        GroupChange::Picture,
+                        Err(crate::group_admin::Failure::Failed),
+                    );
+                }
             }
         }
         self.emit(Event::GroupCreated {
@@ -263,6 +280,26 @@ pub(super) fn group_members(
 }
 
 /// What a failed `create_group` comes to, in the window's terms.
+fn create_options(
+    subject: &str,
+    members: Vec<Jid>,
+    chosen: NewGroupSettings,
+) -> GroupCreateOptions {
+    let mut options = GroupCreateOptions::new(subject)
+        .with_participants(
+            members
+                .into_iter()
+                .map(GroupParticipantOptions::new)
+                .collect(),
+        )
+        .with_ephemeral_expiration(chosen.expiration)
+        .with_member_add_mode(group_admin::add_mode(chosen.members_add))
+        .with_member_link_mode(group_admin::link_mode(chosen.members_share_link));
+    // The library has no setter for this one.
+    options.membership_approval_mode = Some(group_admin::approval_mode(chosen.approval));
+    options
+}
+
 fn create_failure(error: &GroupError) -> CreateFailure {
     use whatsapp_rust::IqError;
     match error {
@@ -338,7 +375,43 @@ mod tests {
             subject: subject.into(),
             members: members.iter().map(|id| (*id).to_owned()).collect(),
             picture: None,
+            settings: Default::default(),
         }
+    }
+
+    /// The timer and three of the permissions go with the request; the
+    /// defaults are the library's.
+    #[test]
+    fn create_sends_the_settings() {
+        use whatsapp_rust::{MemberAddMode, MemberLinkMode, MembershipApprovalMode};
+        let ada: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
+        let plain = create_options("Club", vec![ada.clone()], NewGroupSettings::default());
+        let library = GroupCreateOptions::new("Club");
+        assert_eq!(plain.member_add_mode, library.member_add_mode);
+        assert_eq!(plain.member_link_mode, library.member_link_mode);
+        assert_eq!(
+            plain.membership_approval_mode,
+            library.membership_approval_mode
+        );
+        assert_eq!(plain.ephemeral_expiration, library.ephemeral_expiration);
+        assert_eq!(plain.participants.len(), 1);
+        let chosen = create_options(
+            "Club",
+            vec![ada],
+            NewGroupSettings {
+                expiration: 604_800,
+                members_add: false,
+                members_share_link: true,
+                approval: true,
+            },
+        );
+        assert_eq!(chosen.member_add_mode, Some(MemberAddMode::AdminAdd));
+        assert_eq!(chosen.member_link_mode, Some(MemberLinkMode::AllMemberLink));
+        assert_eq!(
+            chosen.membership_approval_mode,
+            Some(MembershipApprovalMode::On)
+        );
+        assert_eq!(chosen.ephemeral_expiration, Some(604_800));
     }
 
     /// Nothing reaches WhatsApp without someone to add and a name it takes,
@@ -386,11 +459,15 @@ mod tests {
                     admin: true,
                     info_locked: false,
                     read_only: false,
-                    settings: Default::default(),
+                    settings: crate::model::GroupSettings {
+                        creation_read: true,
+                        ..Default::default()
+                    },
                     created_at: 1_700_000_000,
+                    expiration: 604_800,
                     unadded: vec![grace.into()],
                 }),
-                picture: None,
+                picture: Some("no such photo".into()),
             })
             .await;
         let row = worker.archive.chat(chat).unwrap().unwrap();
@@ -399,7 +476,19 @@ mod tests {
         assert_eq!(row.participants, [me, ada]);
         assert!(row.can_edit_info(), "we are its admin");
         assert_eq!(row.last_activity, 1_700_000_000);
+        assert_eq!(row.disappearing_timer(), Some(604_800));
         let filed: Vec<_> = events.try_iter().collect();
+        assert!(
+            filed.iter().any(|event| matches!(
+                event,
+                Event::GroupChanged {
+                    change: GroupChange::Picture,
+                    result: Err(_),
+                    ..
+                }
+            )),
+            "a photo that cannot be read is answered too"
+        );
         let chat_at = filed
             .iter()
             .position(|event| matches!(event, Event::ChatUpdated(row) if row.id == chat));

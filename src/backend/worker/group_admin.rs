@@ -13,13 +13,13 @@ use crate::backend::{GroupAnswer, MemberAnswer};
 use crate::group_admin::{Added, Failure, InviteLink, MemberChange, Permission, Refusal};
 use crate::model::GroupSettings;
 use whatsapp_rust::{
-    GroupError, GroupMetadata, MemberAddMode, MemberLinkMode, MembershipApprovalMode,
+    GroupError, GroupMetadata, MemberAddMode, MemberLinkMode, MembershipApprovalMode, MexError,
     ParticipantChangeResponse,
 };
 
 impl Worker {
     /// The archived group, when it is one we are in.
-    fn managed_group(&self, chat: &str) -> Option<Chat> {
+    pub(super) fn managed_group(&self, chat: &str) -> Option<Chat> {
         self.archive
             .chat(chat)
             .ok()
@@ -28,7 +28,7 @@ impl Worker {
     }
 
     /// The client and the group's JID, or why the request cannot go out.
-    fn group_link(&self, chat: &str) -> Result<(Arc<Client>, Jid), Failure> {
+    pub(super) fn group_link(&self, chat: &str) -> Result<(Arc<Client>, Jid), Failure> {
         let jid = Self::jid_of(chat).ok_or(Failure::Failed)?;
         let client = self.client.clone().ok_or(Failure::Offline)?;
         Ok((client, jid))
@@ -170,6 +170,9 @@ impl Worker {
                         .set_membership_approval(jid, approval_mode(members))
                         .await
                 }
+                Permission::ShareLink => {
+                    groups.set_member_link_mode(&jid, link_mode(members)).await
+                }
             }
             .map_err(|error| failure_of(&error));
             let _ = commands.send(Command::GroupManaged {
@@ -252,7 +255,7 @@ impl Worker {
 
     /// Files what WhatsApp accepted and tells the window.
     pub(super) fn group_managed(&mut self, chat: ChatId, answer: GroupAnswer) {
-        if !matches!(answer, GroupAnswer::Link { .. }) {
+        if !matches!(answer, GroupAnswer::Link { .. } | GroupAnswer::Requests(_)) {
             self.emit(Event::GroupSaving {
                 chat: chat.clone(),
                 saving: false,
@@ -263,6 +266,8 @@ impl Worker {
             GroupAnswer::Added(result) => result.as_ref().err().copied(),
             GroupAnswer::Permission { result, .. } => result.as_ref().err().copied(),
             GroupAnswer::Member { result, .. } => result.as_ref().err().copied(),
+            GroupAnswer::Requests(result) => result.as_ref().err().copied(),
+            GroupAnswer::RequestsAnswered { result, .. } => result.as_ref().err().copied(),
         };
         if let Some(failure) = refused {
             log::warn!("a group change did not happen ({})", failure.kind());
@@ -332,6 +337,12 @@ impl Worker {
                     result,
                 });
             }
+            GroupAnswer::Requests(result) => self.emit(Event::JoinRequests { chat, result }),
+            GroupAnswer::RequestsAnswered {
+                people,
+                approve,
+                result,
+            } => self.join_requests_answered(chat, people, approve, result),
         }
     }
 
@@ -385,6 +396,7 @@ impl Worker {
                 Permission::SendMessages => settings.announce = !members,
                 Permission::AddMembers => settings.members_add = members,
                 Permission::ApproveMembers => settings.approval = members,
+                Permission::ShareLink => settings.members_share_link = members,
                 Permission::EditInfo => {}
             }
             let _ = self.archive.set_group_settings(chat, &settings);
@@ -437,6 +449,13 @@ pub(super) fn settings_of(
         members_add: metadata.member_add_mode == Some(MemberAddMode::AllMemberAdd),
         approval: metadata.membership_approval,
         members_share_link: metadata.member_link_mode == Some(MemberLinkMode::AllMemberLink),
+        created_at: metadata.creation_time.and_then(|at| i64::try_from(at).ok()),
+        creator: metadata
+            .creator_pn
+            .as_ref()
+            .or(metadata.creator.as_ref())
+            .map(|jid| new_group::canonical_jid(jid, lids)),
+        creation_read: true,
         ..GroupSettings::default()
     };
     for participant in &metadata.participants {
@@ -457,7 +476,7 @@ pub(super) fn settings_of(
 }
 
 /// WhatsApp's per-person answers, under canonical chat ids.
-fn member_answers(
+pub(super) fn member_answers(
     answers: &[ParticipantChangeResponse],
     lids: &HashMap<String, String>,
 ) -> Vec<MemberAnswer> {
@@ -489,7 +508,7 @@ fn member_answer(
     }
 }
 
-fn add_mode(members: bool) -> MemberAddMode {
+pub(super) fn add_mode(members: bool) -> MemberAddMode {
     if members {
         MemberAddMode::AllMemberAdd
     } else {
@@ -497,7 +516,15 @@ fn add_mode(members: bool) -> MemberAddMode {
     }
 }
 
-fn approval_mode(on: bool) -> MembershipApprovalMode {
+pub(super) fn link_mode(members: bool) -> MemberLinkMode {
+    if members {
+        MemberLinkMode::AllMemberLink
+    } else {
+        MemberLinkMode::AdminLink
+    }
+}
+
+pub(super) fn approval_mode(on: bool) -> MembershipApprovalMode {
     if on {
         MembershipApprovalMode::On
     } else {
@@ -506,18 +533,27 @@ fn approval_mode(on: bool) -> MembershipApprovalMode {
 }
 
 /// What a failed group request comes to, in the window's terms.
-fn failure_of(error: &GroupError) -> Failure {
+pub(super) fn failure_of(error: &GroupError) -> Failure {
+    match error {
+        // Who may share the link goes through WhatsApp's newer requests.
+        GroupError::Iq(error) | GroupError::Mex(MexError::Request(error)) => iq_failure(error),
+        GroupError::Mex(MexError::GraphQl { code, .. }) => {
+            u16::try_from(*code).map_or(Failure::Failed, Failure::from_code)
+        }
+        _ => Failure::Failed,
+    }
+}
+
+fn iq_failure(error: &whatsapp_rust::IqError) -> Failure {
     use whatsapp_rust::IqError;
     match error {
-        GroupError::Iq(IqError::Timeout) => Failure::Timeout,
-        GroupError::Iq(
-            IqError::NotConnected
-            | IqError::Disconnected(_)
-            | IqError::Socket(_)
-            | IqError::ClientState(_)
-            | IqError::InternalChannelClosed,
-        ) => Failure::Offline,
-        GroupError::Iq(IqError::ServerError { code, .. }) => Failure::from_code(*code),
+        IqError::Timeout => Failure::Timeout,
+        IqError::NotConnected
+        | IqError::Disconnected(_)
+        | IqError::Socket(_)
+        | IqError::ClientState(_)
+        | IqError::InternalChannelClosed => Failure::Offline,
+        IqError::ServerError { code, .. } => Failure::from_code(*code),
         _ => Failure::Failed,
     }
 }
@@ -591,6 +627,9 @@ mod tests {
                 members_share_link: false,
                 admins: vec!["15550000003@s.whatsapp.net".into(), ADA.into()],
                 super_admins: vec!["15550000003@s.whatsapp.net".into()],
+                created_at: None,
+                creator: None,
+                creation_read: true,
             }
         );
         // Unsaid modes are WhatsApp's default: admins only.
@@ -599,8 +638,39 @@ mod tests {
     }
 
     #[test]
+    fn settings_keep_the_creation_time_and_creator() {
+        let lids = HashMap::from([("900".to_owned(), "15550000003".to_owned())]);
+        let mut metadata = GroupMetadata::new(GROUP.parse().unwrap());
+        metadata.creation_time = Some(1_700_000_000);
+        metadata.creator = Some("900@lid".parse().unwrap());
+        let known = settings_of(&metadata, &lids);
+        assert_eq!(known.created_at, Some(1_700_000_000));
+        assert_eq!(known.creator.as_deref(), Some("15550000003@s.whatsapp.net"));
+        metadata.creator_pn = Some(ADA.parse().unwrap());
+        metadata.creation_time = Some(u64::MAX);
+        let named = settings_of(&metadata, &HashMap::new());
+        assert_eq!(named.creator.as_deref(), Some(ADA), "their number first");
+        assert_eq!(named.created_at, None);
+    }
+
+    #[test]
     fn modes_and_errors_translate_to_the_library_and_back() {
         use whatsapp_rust::IqError;
+        assert_eq!(link_mode(true), MemberLinkMode::AllMemberLink);
+        assert_eq!(link_mode(false), MemberLinkMode::AdminLink);
+        assert_eq!(
+            failure_of(&GroupError::Mex(MexError::Request(IqError::Timeout))),
+            Failure::Timeout
+        );
+        let refused = |code| {
+            GroupError::Mex(MexError::GraphQl {
+                code,
+                message: String::new(),
+                source: "x".into(),
+            })
+        };
+        assert_eq!(failure_of(&refused(403)), Failure::Refused);
+        assert_eq!(failure_of(&refused(-1)), Failure::Failed);
         assert_eq!(add_mode(true), MemberAddMode::AllMemberAdd);
         assert_eq!(add_mode(false), MemberAddMode::AdminAdd);
         assert_eq!(approval_mode(true), MembershipApprovalMode::On);
@@ -748,6 +818,7 @@ mod tests {
             (Permission::SendMessages, false),
             (Permission::AddMembers, true),
             (Permission::ApproveMembers, true),
+            (Permission::ShareLink, true),
         ] {
             worker
                 .handle_command(Command::GroupManaged {
@@ -764,6 +835,7 @@ mod tests {
         assert_eq!(filed.info_locked, Some(false));
         let settings = filed.group_settings.unwrap();
         assert!(settings.announce && settings.members_add && settings.approval);
+        assert!(settings.members_share_link);
 
         worker.request_group_info(GROUP, true);
         let generation = worker
