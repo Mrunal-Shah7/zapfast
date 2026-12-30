@@ -4311,6 +4311,8 @@ impl App {
             } => {
                 self.presence.insert(id, Presence { online, last_seen });
             }
+            // For the Android app: the desktop has its own words for a save.
+            Event::About { .. } | Event::ContactSaveFinished { .. } => {}
             Event::Avatar { id, full, path } => {
                 // A changed picture arrives under the file name of the one it
                 // replaces, which egui would otherwise keep showing.
