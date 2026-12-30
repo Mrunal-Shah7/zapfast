@@ -55,6 +55,7 @@ use early_events::WaitingReaction;
 mod favorite_chats;
 mod group_admin;
 mod interactive;
+mod join_requests;
 mod link_preview;
 mod link_preview_setting;
 mod link_watch;
@@ -71,12 +72,13 @@ mod stickers;
 mod write_batching;
 
 use super::{
-    Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SaveFailure, SendTurn,
-    StickerFailure, StickerResult, Unsent, UploadFailure, UploadForm, UploadRequest, UploadResult,
-    Waker, read_sync::ReadSync, sticker_import::ImportError,
+    Command, Event, GroupChange, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal,
+    SaveFailure, SendTurn, StickerFailure, StickerResult, Unsent, UploadFailure, UploadForm,
+    UploadRequest, UploadResult, Waker, read_sync::ReadSync, sticker_import::ImportError,
 };
 use crate::app::PAGE;
 use crate::archive::Archive;
+use crate::group_admin::Failure;
 use crate::model::UploadGate;
 use crate::model::{
     ATTACHMENT_DOWNLOAD_LIMIT, Chat, ChatId, ChatKind, Contact, Content, Delivery, Gif, GifError,
@@ -2293,6 +2295,8 @@ impl Worker {
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
                     | Event::About { .. }
+                    | Event::JoinRequests { .. }
+                    | Event::JoinRequestsAnswered { .. }
                     | Event::SearchHits { .. }
                     | Event::Labels(_)
                     | Event::Typing { .. }
@@ -4263,6 +4267,12 @@ impl Worker {
                     && (chat.group_description.is_some() || chat.left)
                     // Nor its permissions and admins, before group management.
                     && (chat.group_settings.is_some() || chat.left)
+                    // Nor who made the group, and when.
+                    && (chat.left
+                        || chat
+                            .group_settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.creation_read))
             });
             if known {
                 return;
@@ -4842,6 +4852,27 @@ impl Worker {
                     && self.archive.set_info_locked(&chat, locked).is_ok()
                 {
                     self.emit_chat(&chat);
+                }
+                // An admin removed us, or we left on another device. Should this
+                // be an old notice, the metadata asked for below lists us again.
+                if let GroupNotificationAction::Remove { participants, .. } = &*update.action
+                    && participants.iter().any(|person| {
+                        self.is_me(&self.canonical(&person.jid))
+                            || person
+                                .phone_number
+                                .as_ref()
+                                .is_some_and(|number| self.is_me(&self.canonical(number)))
+                    })
+                {
+                    self.finish_leave(&chat, false);
+                }
+                if matches!(
+                    &*update.action,
+                    GroupNotificationAction::CreatedMembershipRequests { .. }
+                        | GroupNotificationAction::RevokedMembershipRequests { .. }
+                        | GroupNotificationAction::MembershipApprovalRequest { .. }
+                ) {
+                    self.emit(Event::JoinRequestsChanged { chat: chat.clone() });
                 }
                 self.request_group_info(&chat, true);
             }
@@ -8477,6 +8508,12 @@ impl Worker {
                 member,
                 change,
             } => self.change_group_member(chat, member, change),
+            Command::ListJoinRequests { chat } => self.list_join_requests(chat),
+            Command::AnswerJoinRequests {
+                chat,
+                people,
+                approve,
+            } => self.answer_join_requests(chat, people, approve),
             Command::GroupManaged { chat, answer } => self.group_managed(chat, answer),
             #[cfg(feature = "desktop")]
             Command::PickGroupPicture(chat) => {
@@ -8517,7 +8554,8 @@ impl Worker {
                 subject,
                 members,
                 picture,
-            } => self.create_group(request, subject, members, picture),
+                settings,
+            } => self.create_group(request, subject, members, picture, settings),
             Command::GroupCreated {
                 request,
                 result,
@@ -9880,27 +9918,28 @@ impl Worker {
     /// meanwhile.
     fn set_group_name(&mut self, chat: ChatId, name: String) {
         let name = name.trim().to_owned();
+        let change = GroupChange::Name;
         let Ok(Some(row)) = self.archive.chat(&chat) else {
-            return;
+            return self.group_changed(chat, change, Err(Failure::Failed));
         };
         if name.is_empty() || name == row.name {
-            return;
+            return self.group_changed(chat, change, Ok(()));
         }
         if !self.may_edit_group(&chat) {
-            return;
+            return self.group_changed(chat, change, Err(Failure::Refused));
         }
         let Ok(subject) = whatsapp_rust::GroupSubject::new(name.clone()) else {
             self.emit(Event::Error(format!(
                 "A group name can have at most {} characters.",
                 crate::model::GROUP_NAME_LIMIT
             )));
-            return;
+            return self.group_changed(chat, change, Err(Failure::Failed));
         };
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
             self.emit(Event::Error(
                 "Connect to WhatsApp to change the group's name.".to_owned(),
             ));
-            return;
+            return self.group_changed(chat, change, Err(Failure::Offline));
         };
         self.emit(Event::GroupSaving {
             chat: chat.clone(),
@@ -9914,7 +9953,7 @@ impl Worker {
                 .groups()
                 .set_subject(jid, subject)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| group_admin::failure_of(&error));
             let _ = commands.send(Command::GroupEdited {
                 chat,
                 edit: GroupEdit::Name(name),
@@ -9929,14 +9968,15 @@ impl Worker {
     /// empty, once WhatsApp accepts.
     fn set_group_description(&mut self, chat: ChatId, description: String) {
         let description = description.trim().to_owned();
+        let change = GroupChange::Description;
         let Ok(Some(row)) = self.archive.chat(&chat) else {
-            return;
+            return self.group_changed(chat, change, Err(Failure::Failed));
         };
         if description == row.group_description.as_deref().unwrap_or_default().trim() {
-            return;
+            return self.group_changed(chat, change, Ok(()));
         }
         if !self.may_edit_group(&chat) {
-            return;
+            return self.group_changed(chat, change, Err(Failure::Refused));
         }
         let text = if description.is_empty() {
             None
@@ -9947,13 +9987,13 @@ impl Worker {
                 "A group description can have at most {} characters.",
                 crate::model::GROUP_DESCRIPTION_LIMIT
             )));
-            return;
+            return self.group_changed(chat, change, Err(Failure::Failed));
         };
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
             self.emit(Event::Error(
                 "Connect to WhatsApp to change the group's description.".to_owned(),
             ));
-            return;
+            return self.group_changed(chat, change, Err(Failure::Offline));
         };
         self.emit(Event::GroupSaving {
             chat: chat.clone(),
@@ -9967,7 +10007,7 @@ impl Worker {
                 .groups()
                 .set_description(jid, text, whatsapp_rust::PreviousDescription::Resolve)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| group_admin::failure_of(&error));
             let _ = commands.send(Command::GroupEdited {
                 chat,
                 edit: GroupEdit::Description(description),
@@ -9980,14 +10020,19 @@ impl Worker {
 
     /// Sets the group's photo to a prepared JPEG, or removes it.
     fn set_group_picture(&mut self, chat: ChatId, jpeg: Option<Vec<u8>>) {
+        let change = if jpeg.is_some() {
+            GroupChange::Picture
+        } else {
+            GroupChange::PictureRemoved
+        };
         if !self.may_edit_group(&chat) {
-            return;
+            return self.group_changed(chat, change, Err(Failure::Refused));
         }
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
             self.emit(Event::Error(
                 "Connect to WhatsApp to change the group's photo.".to_owned(),
             ));
-            return;
+            return self.group_changed(chat, change, Err(Failure::Offline));
         };
         self.emit(Event::GroupSaving {
             chat: chat.clone(),
@@ -10007,7 +10052,7 @@ impl Worker {
                 None => client.groups().remove_profile_picture(jid).await,
             }
             .map(|_| ())
-            .map_err(|error| error.to_string());
+            .map_err(|error| group_admin::failure_of(&error));
             let _ = commands.send(Command::GroupEdited {
                 chat,
                 edit: GroupEdit::Picture { removed },
@@ -10018,8 +10063,37 @@ impl Worker {
         });
     }
 
+    /// Says what became of a change, for a window that waits for it.
+    pub(super) fn group_changed(
+        &self,
+        chat: ChatId,
+        change: GroupChange,
+        result: Result<(), Failure>,
+    ) {
+        self.emit(Event::GroupChanged {
+            chat,
+            change,
+            result,
+        });
+    }
+
     /// Applies WhatsApp's answer to a group name, photo or timer change.
-    fn group_edited(&mut self, chat: ChatId, edit: GroupEdit, result: Result<(), String>) {
+    fn group_edited(&mut self, chat: ChatId, edit: GroupEdit, result: Result<(), Failure>) {
+        let change = match &edit {
+            GroupEdit::Name(_) => Some(GroupChange::Name),
+            GroupEdit::Description(_) => Some(GroupChange::Description),
+            GroupEdit::Picture { removed: false } => Some(GroupChange::Picture),
+            GroupEdit::Picture { removed: true } => Some(GroupChange::PictureRemoved),
+            GroupEdit::Timer(_) => None,
+        };
+        self.group_edit_filed(chat.clone(), edit, result);
+        // Last: by then the chat has the change.
+        if let Some(change) = change {
+            self.group_changed(chat, change, result);
+        }
+    }
+
+    fn group_edit_filed(&mut self, chat: ChatId, edit: GroupEdit, result: Result<(), Failure>) {
         // A timer has its own saving state, so a rename in flight and a timer
         // change no longer clear each other.
         match &edit {
@@ -10057,12 +10131,9 @@ impl Worker {
             // metadata, so a newer change is never overwritten and no notice
             // is invented here.
             (Ok(()), GroupEdit::Timer(_)) => self.request_group_info(&chat, true),
-            (Err(error), edit) => {
-                let refused = group_edit_refused(&error);
-                log::warn!(
-                    "could not change group info ({})",
-                    if refused { "refused" } else { "failed" }
-                );
+            (Err(failure), edit) => {
+                let refused = failure == Failure::Refused;
+                log::warn!("could not change group info ({})", failure.kind());
                 let timer = matches!(&edit, GroupEdit::Timer(_));
                 self.emit(Event::Error(if refused {
                     // The refusal names what was being changed: a timer has
@@ -10116,22 +10187,24 @@ impl Worker {
                 "Could not leave the group.".into()
             }));
             self.emit_chat(&chat);
+            self.group_left(chat, channel, Err(Failure::Offline));
             return;
         };
+        // The words for the log, and what a group's window is told.
         let result = if channel {
             client
                 .newsletter()
                 .leave(&jid)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| (error.to_string(), Failure::Failed))
         } else {
             client
                 .groups()
                 .leave(jid)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| (error.to_string(), group_admin::failure_of(&error)))
         };
-        if let Err(error) = result {
+        if let Err((error, failure)) = result {
             if channel {
                 log::warn!("could not leave channel: {error}");
             } else {
@@ -10145,9 +10218,17 @@ impl Worker {
             // The chat goes back to what the archive says, which rolls back
             // the optimistic mark the interface made when the menu was used.
             self.emit_chat(&chat);
+            self.group_left(chat, channel, Err(failure));
             return;
         }
         self.finish_leave(&chat, archive);
+        self.group_left(chat, channel, Ok(()));
+    }
+
+    fn group_left(&self, chat: ChatId, channel: bool, result: Result<(), Failure>) {
+        if !channel {
+            self.emit(Event::GroupLeft { chat, result });
+        }
     }
 
     /// Marks the chat as one we can no longer post in, once the phone agreed.
@@ -14717,14 +14798,6 @@ fn square_picture_jpeg(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
 
 /// What a refused change to a group's info says.
 const GROUP_EDIT_REFUSED: &str = "Only admins can change this group's name and photo.";
-
-/// Whether WhatsApp refused a group change because we may not make it,
-/// rather than failing to carry it out.
-fn group_edit_refused(error: &str) -> bool {
-    ["forbidden", "not-authorized", "code=401", "code=403"]
-        .iter()
-        .any(|word| error.contains(word))
-}
 
 /// Builds the pre-download attachment thumbnail.
 fn thumbnail_jpeg(image: &image::DynamicImage) -> Option<Vec<u8>> {
@@ -20935,7 +21008,10 @@ mod receipt_tests {
                 info_locked: true,
                 admin: true,
                 subject_generation: 0,
-                settings: Default::default(),
+                settings: crate::model::GroupSettings {
+                    creation_read: true,
+                    ..Default::default()
+                },
                 settings_generation: 0,
             })
             .await;
@@ -21102,7 +21178,10 @@ mod receipt_tests {
                     info_locked: false,
                     admin: false,
                     subject_generation: 0,
-                    settings: Default::default(),
+                    settings: crate::model::GroupSettings {
+                        creation_read: true,
+                        ..Default::default()
+                    },
                     settings_generation: 0,
                 })
                 .await;
@@ -21377,6 +21456,171 @@ mod receipt_tests {
         }
     }
 
+    /// Being removed ends like leaving: nothing more can be sent, and the
+    /// window learns it. Metadata that lists us again takes it back.
+    #[tokio::test]
+    async fn being_removed_marks_the_group_left() {
+        use whatsapp_rust::wacore::stanza::groups::{
+            GroupNotificationAction, GroupParticipantInfo,
+        };
+        for (removed, left) in [(ME, true), (PEER, false)] {
+            let (mut worker, events, _inbox, _wa) = worker();
+            let group = "fixture@g.us";
+            worker.me_pn = Some(ME.into());
+            worker.archive.ensure_chat(group, "Fixture").unwrap();
+            worker
+                .archive
+                .set_group_info(group, Some("Fixture"), &[ME.into(), PEER.into()], false)
+                .unwrap();
+            worker.archive.set_group_rights(group, false, true).unwrap();
+            let update = wa_events::GroupUpdate::builder()
+                .group_jid(group.parse().unwrap())
+                .timestamp(whatsapp_rust::wacore::time::from_secs(100).unwrap())
+                .is_lid_addressing_mode(false)
+                .action(Box::new(
+                    GroupNotificationAction::remove()
+                        .participants(vec![
+                            GroupParticipantInfo::builder()
+                                .jid(removed.parse().unwrap())
+                                .build(),
+                        ])
+                        .build(),
+                ))
+                .build();
+            worker
+                .handle_wa_event(Arc::new(wa_events::Event::GroupUpdate(update)))
+                .await;
+            let row = worker.archive.chat(group).unwrap().unwrap();
+            assert_eq!(row.left, left);
+            assert_eq!(row.can_manage_group(), !left);
+            assert_eq!(
+                events
+                    .try_iter()
+                    .any(|event| matches!(event, Event::ChatUpdated(row) if row.left)),
+                left
+            );
+            assert!(worker.group_info_queue.contains(&group.to_owned()));
+        }
+    }
+
+    /// Groups from before their creation was kept are asked for it once.
+    #[tokio::test]
+    async fn an_old_group_is_asked_once_who_made_it() {
+        let (mut worker, _events, _inbox, _wa) = worker();
+        let group = "fixture@g.us";
+        worker.archive.ensure_chat(group, "Fixture").unwrap();
+        worker
+            .archive
+            .set_group_info(group, Some("Fixture"), &[PEER.into()], false)
+            .unwrap();
+        worker
+            .archive
+            .set_group_rights(group, false, false)
+            .unwrap();
+        worker.archive.set_group_description(group, "").unwrap();
+        let mut settings = crate::model::GroupSettings::default();
+        worker.archive.set_group_settings(group, &settings).unwrap();
+        worker.request_group_info(group, false);
+        assert_eq!(worker.group_info_queue.pop_front().as_deref(), Some(group));
+        worker.group_info_requested.clear();
+        settings.creation_read = true;
+        worker.archive.set_group_settings(group, &settings).unwrap();
+        worker.request_group_info(group, false);
+        assert!(worker.group_info_queue.is_empty());
+    }
+
+    /// Every edit is answered, one that was not sent too.
+    #[tokio::test]
+    async fn edits_and_leaving_answer_with_their_result() {
+        let (mut worker, events, _inbox, _wa) = worker();
+        let group = "fixture@g.us";
+        let changes = |events: &std::sync::mpsc::Receiver<Event>| -> Vec<_> {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::GroupChanged { change, result, .. } => Some((Some(change), result)),
+                    Event::GroupLeft { result, .. } => Some((None, result)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let name = |name: &str| Command::SetGroupName {
+            chat: group.into(),
+            name: name.into(),
+        };
+        let about = |description: &str| Command::SetGroupDescription {
+            chat: group.into(),
+            description: description.into(),
+        };
+        let photo = |jpeg| Command::SetGroupPicture {
+            chat: group.into(),
+            jpeg,
+        };
+        worker.handle_command(name("Trip")).await;
+        assert_eq!(
+            changes(&events),
+            [(Some(GroupChange::Name), Err(Failure::Failed))],
+            "a chat nobody knows"
+        );
+        worker.archive.ensure_chat(group, "Fixture").unwrap();
+        worker.archive.set_group_rights(group, true, false).unwrap();
+        worker.handle_command(name("Fixture")).await;
+        worker.handle_command(about("")).await;
+        worker.handle_command(name("Trip")).await;
+        worker.handle_command(about("New")).await;
+        worker.handle_command(photo(None)).await;
+        assert_eq!(
+            changes(&events),
+            [
+                (Some(GroupChange::Name), Ok(())),
+                (Some(GroupChange::Description), Ok(())),
+                (Some(GroupChange::Name), Err(Failure::Refused)),
+                (Some(GroupChange::Description), Err(Failure::Refused)),
+                (Some(GroupChange::PictureRemoved), Err(Failure::Refused)),
+            ]
+        );
+        worker.archive.set_group_rights(group, true, true).unwrap();
+        worker.handle_command(name("Trip")).await;
+        worker.handle_command(about("New")).await;
+        worker.handle_command(photo(Some(vec![1]))).await;
+        worker
+            .handle_command(Command::LeaveGroup {
+                chat: group.into(),
+                archive: false,
+            })
+            .await;
+        assert_eq!(
+            changes(&events),
+            [
+                (Some(GroupChange::Name), Err(Failure::Offline)),
+                (Some(GroupChange::Description), Err(Failure::Offline)),
+                (Some(GroupChange::Picture), Err(Failure::Offline)),
+                (None, Err(Failure::Offline)),
+            ]
+        );
+        for (edit, change) in [
+            (GroupEdit::Name("Trip".into()), Some(GroupChange::Name)),
+            (
+                GroupEdit::Picture { removed: true },
+                Some(GroupChange::PictureRemoved),
+            ),
+            (GroupEdit::Timer(0), None),
+        ] {
+            for result in [Ok(()), Err(Failure::RateLimited)] {
+                worker
+                    .handle_command(Command::GroupEdited {
+                        chat: group.into(),
+                        edit: edit.clone(),
+                        session: worker.account_session,
+                        result,
+                    })
+                    .await;
+                let expected: Vec<_> = change.map(|_| (change, result)).into_iter().collect();
+                assert_eq!(changes(&events), expected);
+            }
+        }
+    }
+
     fn errors(events: &std::sync::mpsc::Receiver<Event>) -> Vec<String> {
         events
             .try_iter()
@@ -21422,7 +21666,7 @@ mod receipt_tests {
                 chat: chat.into(),
                 edit: GroupEdit::Description("New".into()),
                 session: worker.account_session,
-                result: Err("refused".into()),
+                result: Err(Failure::Failed),
             })
             .await;
         assert_eq!(stored(&worker).as_deref(), Some("Old"));
@@ -21559,7 +21803,7 @@ mod receipt_tests {
                 chat: chat.into(),
                 edit: GroupEdit::Name("Trip".into()),
                 session: 0,
-                result: Err("received a server error response: code=403, text='forbidden'".into()),
+                result: Err(Failure::Refused),
             })
             .await;
         assert_eq!(
@@ -21584,7 +21828,7 @@ mod receipt_tests {
                 chat: chat.into(),
                 edit: GroupEdit::Timer(604_800),
                 session: 0,
-                result: Err("received a server error response: code=403, text='forbidden'".into()),
+                result: Err(Failure::Refused),
             })
             .await;
         assert_eq!(
@@ -21624,7 +21868,7 @@ mod receipt_tests {
                     chat: chat.into(),
                     edit,
                     session: 0,
-                    result: Err("IQ request timed out".into()),
+                    result: Err(Failure::Timeout),
                 })
                 .await;
             assert_eq!(errors(&events), vec!["saving".to_owned(), said.to_owned()]);
@@ -21705,24 +21949,10 @@ mod receipt_tests {
                 chat: chat.into(),
                 edit: GroupEdit::Picture { removed: false },
                 session: 0,
-                result: Err("IQ request timed out".into()),
+                result: Err(Failure::Timeout),
             })
             .await;
         assert!(worker.group_pictures_sent.is_empty());
-    }
-
-    #[test]
-    fn refused_group_edits_are_told_from_failures() {
-        assert!(group_edit_refused(
-            "received a server error response: code=403, text='forbidden'"
-        ));
-        assert!(group_edit_refused(
-            "received a server error response: code=401, text='not-authorized'"
-        ));
-        assert!(!group_edit_refused("IQ request timed out"));
-        assert!(!group_edit_refused(
-            "received a server error response: code=500, text='internal-server-error'"
-        ));
     }
 
     /// Pictures are cropped to their centred square and scaled down to the

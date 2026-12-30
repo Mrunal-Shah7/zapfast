@@ -85,7 +85,7 @@ impl Worker {
                     .groups()
                     .set_ephemeral(jid, seconds)
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| super::group_admin::failure_of(&error));
                 let _ = commands.send(Command::GroupEdited {
                     chat,
                     edit: GroupEdit::Timer(seconds),
@@ -1269,7 +1269,7 @@ mod tests {
                 chat: group.into(),
                 edit: GroupEdit::Timer(0),
                 session: 0,
-                result: Err("boom".into()),
+                result: Err(crate::group_admin::Failure::Failed),
             })
             .await;
         assert_eq!(

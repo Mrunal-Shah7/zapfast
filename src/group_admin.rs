@@ -21,6 +21,9 @@ pub enum Permission {
     AddMembers,
     /// Approve new members before they join.
     ApproveMembers,
+    /// See and share the invite link. Not in `ALL`: only the Android app
+    /// offers it.
+    ShareLink,
 }
 
 impl Permission {
@@ -39,6 +42,7 @@ impl Permission {
             Self::SendMessages => "send messages",
             Self::AddMembers => "add members",
             Self::ApproveMembers => "approve members",
+            Self::ShareLink => "share link",
         }
     }
 
@@ -51,6 +55,7 @@ impl Permission {
             Self::SendMessages => settings.map(|settings| !settings.announce),
             Self::AddMembers => settings.map(|settings| settings.members_add),
             Self::ApproveMembers => settings.map(|settings| settings.approval),
+            Self::ShareLink => settings.map(|settings| settings.members_share_link),
         }
     }
 
@@ -61,6 +66,8 @@ impl Permission {
             Self::SendMessages => gettext(locale, "Send new messages"),
             Self::AddMembers => gettext(locale, "Add other members"),
             Self::ApproveMembers => gettext(locale, "Approve new members"),
+            // Never shown here, so not for the translators.
+            Self::ShareLink => "Invite via link".into(),
         }
         .into_owned()
     }
@@ -78,6 +85,7 @@ impl Permission {
                 locale,
                 "When turned on, admins must approve anyone who wants to join.",
             ),
+            Self::ShareLink => "Let members see and share the group's invite link.".into(),
         }
         .into_owned()
     }

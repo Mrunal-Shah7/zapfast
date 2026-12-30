@@ -340,6 +340,13 @@ pub struct GroupSettings {
     pub admins: Vec<String>,
     /// The creator (WhatsApp's super admin), under canonical chat ids.
     pub super_admins: Vec<String>,
+    /// When the group was made, in Unix seconds; `None` until its metadata said.
+    pub created_at: Option<i64>,
+    /// Who made it, under a canonical chat id; they may have left since.
+    pub creator: Option<String>,
+    /// The metadata was asked for both. Not every group names them, and one
+    /// that does not is not asked again.
+    pub creation_read: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -4311,8 +4311,14 @@ impl App {
             } => {
                 self.presence.insert(id, Presence { online, last_seen });
             }
-            // For the Android app: the desktop has its own words for a save.
-            Event::About { .. } | Event::ContactSaveFinished { .. } => {}
+            // For the Android app: the desktop has its own words for these.
+            Event::About { .. }
+            | Event::ContactSaveFinished { .. }
+            | Event::GroupChanged { .. }
+            | Event::GroupLeft { .. }
+            | Event::JoinRequests { .. }
+            | Event::JoinRequestsAnswered { .. }
+            | Event::JoinRequestsChanged { .. } => {}
             Event::Avatar { id, full, path } => {
                 // A changed picture arrives under the file name of the one it
                 // replaces, which egui would otherwise keep showing.
@@ -10200,6 +10206,7 @@ impl App {
             subject,
             members,
             picture,
+            settings: Default::default(),
         });
     }
 
@@ -19888,7 +19895,9 @@ mod tests {
                 subject,
                 members,
                 picture: None,
+                settings,
             }) => {
+                assert_eq!(settings, Default::default());
                 assert_eq!(subject, "Book club");
                 assert_eq!(members, [ada, grace]);
                 request

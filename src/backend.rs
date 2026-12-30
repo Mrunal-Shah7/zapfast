@@ -914,6 +914,8 @@ pub enum Command {
         subject: String,
         members: Vec<ChatId>,
         picture: Option<std::path::PathBuf>,
+        /// The settings that go with the request itself.
+        settings: NewGroupSettings,
     },
     /// Internal: WhatsApp answered `CreateGroup`.
     GroupCreated {
@@ -946,6 +948,18 @@ pub enum Command {
         member: ChatId,
         change: crate::group_admin::MemberChange,
     },
+    /// Asks who wants to join a group, for its admins; answered by
+    /// `Event::JoinRequests`.
+    ListJoinRequests {
+        chat: ChatId,
+    },
+    /// Lets people in who asked to join, or turns them away; answered by
+    /// `Event::JoinRequestsAnswered`.
+    AnswerJoinRequests {
+        chat: ChatId,
+        people: Vec<ChatId>,
+        approve: bool,
+    },
     /// Internal: WhatsApp answered one of the group management commands.
     GroupManaged {
         chat: ChatId,
@@ -958,7 +972,7 @@ pub enum Command {
         chat: ChatId,
         edit: GroupEdit,
         session: u64,
-        result: Result<(), String>,
+        result: Result<(), crate::group_admin::Failure>,
     },
     /// Internal: the server accepted a profile change.
     ProfileSaved {
@@ -1886,6 +1900,24 @@ pub enum Event {
         change: crate::group_admin::MemberChange,
         result: Result<(), crate::group_admin::Failure>,
     },
+    /// Who asks to join a group, in WhatsApp's order.
+    JoinRequests {
+        chat: ChatId,
+        result: Result<Vec<JoinRequest>, crate::group_admin::Failure>,
+    },
+    /// `Command::AnswerJoinRequests` finished; each person has an answer of
+    /// their own.
+    JoinRequestsAnswered {
+        chat: ChatId,
+        /// Those it was about, for an answer that names nobody.
+        people: Vec<ChatId>,
+        approve: bool,
+        result: Result<Vec<MemberAnswer>, crate::group_admin::Failure>,
+    },
+    /// Someone asked to join, took it back, or was answered elsewhere.
+    JoinRequestsChanged {
+        chat: ChatId,
+    },
     /// `Command::CreateGroup` finished: the group is filed and can open.
     GroupCreated {
         request: u64,
@@ -1962,6 +1994,18 @@ pub enum Event {
         chat: ChatId,
         saving: bool,
     },
+    /// What became of a change to a group's name, description or photo; one
+    /// that was not sent is answered too. The words for it are in `Error`.
+    GroupChanged {
+        chat: ChatId,
+        change: GroupChange,
+        result: Result<(), crate::group_admin::Failure>,
+    },
+    /// What became of leaving a group. A channel has no such answer.
+    GroupLeft {
+        chat: ChatId,
+        result: Result<(), crate::group_admin::Failure>,
+    },
     /// A disappearing-timer change went to WhatsApp (`saving`), or WhatsApp
     /// answered it, for a direct chat or a group. The chat keeps its current
     /// timer until the answer.
@@ -2003,6 +2047,51 @@ pub enum GroupAnswer {
         change: crate::group_admin::MemberChange,
         result: Result<Vec<MemberAnswer>, crate::group_admin::Failure>,
     },
+    Requests(Result<Vec<JoinRequest>, crate::group_admin::Failure>),
+    RequestsAnswered {
+        people: Vec<ChatId>,
+        approve: bool,
+        result: Result<Vec<MemberAnswer>, crate::group_admin::Failure>,
+    },
+}
+
+/// What of a group's info was changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupChange {
+    Name,
+    Description,
+    Picture,
+    PictureRemoved,
+}
+
+/// Someone who asks to join a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinRequest {
+    /// Their canonical chat id.
+    pub id: ChatId,
+    /// When they asked, in Unix seconds.
+    pub asked_at: Option<i64>,
+}
+
+/// What a new group is made with. The default is WhatsApp's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewGroupSettings {
+    /// The disappearing-messages timer in seconds; 0 for off.
+    pub expiration: u32,
+    pub members_add: bool,
+    pub members_share_link: bool,
+    pub approval: bool,
+}
+
+impl Default for NewGroupSettings {
+    fn default() -> Self {
+        Self {
+            expiration: 0,
+            members_add: true,
+            members_share_link: false,
+            approval: false,
+        }
+    }
 }
 
 /// What WhatsApp said about one person in a member change.
@@ -2031,6 +2120,8 @@ pub struct CreatedGroup {
     pub settings: crate::model::GroupSettings,
     /// When WhatsApp made it, in Unix seconds.
     pub created_at: i64,
+    /// Its disappearing-messages timer in seconds; 0 for none.
+    pub expiration: u32,
     /// The people picked whom WhatsApp did not add. Empty when the members
     /// could not be confirmed.
     pub unadded: Vec<ChatId>,
