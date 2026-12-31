@@ -12,6 +12,7 @@
 //! redelivery replaces it rather than making a second one.
 
 use super::*;
+use crate::backend::TimerFailure;
 
 /// How long a sent timer change waits for its server ack before the control
 /// is re-enabled and the change is reported as failed.
@@ -46,6 +47,15 @@ pub(super) struct EarlyAck {
     at: Instant,
 }
 
+/// A group's refusal as the timer's own: only an admin may change it.
+pub(super) fn group_failure(failure: Failure) -> TimerFailure {
+    match failure {
+        Failure::Refused => TimerFailure::NotAdmin,
+        Failure::Offline => TimerFailure::Offline,
+        _ => TimerFailure::Refused,
+    }
+}
+
 impl Worker {
     /// Changes a chat's disappearing-message timer using the direct or group
     /// WhatsApp API. A direct change is written only once the server acks it;
@@ -62,6 +72,7 @@ impl Worker {
                 .flatten()
                 .is_some_and(|row| row.can_edit_info())
         {
+            self.timer_answer(&chat, Some(TimerFailure::NotAdmin));
             self.emit(Event::Error(
                 "Only admins can change disappearing messages.".to_owned(),
             ));
@@ -70,6 +81,7 @@ impl Worker {
         // A send on a dropped socket would fail as "client is not connected";
         // say to reconnect instead, as the other send paths do.
         let (Some(client), Some(jid)) = (self.connected_client(), Self::jid_of(&chat)) else {
+            self.timer_answer(&chat, Some(TimerFailure::Offline));
             self.emit(Event::Error(
                 "Connect to WhatsApp to change disappearing messages.".to_owned(),
             ));
@@ -140,6 +152,21 @@ impl Worker {
         }
     }
 
+    /// How a change ended, for each id the chat has, as `timer_saving`.
+    pub(super) fn timer_answer(&self, chat: &ChatId, failure: Option<TimerFailure>) {
+        self.emit(Event::TimerAnswer {
+            chat: chat.clone(),
+            failure,
+        });
+        let canonical = self.canonical_str(chat);
+        if canonical != *chat {
+            self.emit(Event::TimerAnswer {
+                chat: canonical,
+                failure,
+            });
+        }
+    }
+
     /// Takes a direct timer change off the wire. `Ok` carries the sent
     /// message's id and setting time: the change is written only when the
     /// server acks it, so the control stays disabled until then. A send that
@@ -173,6 +200,7 @@ impl Worker {
             }
             Err(error) => {
                 self.timer_saving(&chat, false);
+                self.timer_answer(&chat, Some(TimerFailure::Refused));
                 log::warn!("could not change disappearing messages ({error})");
                 self.emit(Event::Error(
                     "Could not change disappearing messages.".to_owned(),
@@ -205,8 +233,10 @@ impl Worker {
         });
         // A timed-out attempt already cleared saving at its deadline. A retry
         // may now be sending but not yet registered in awaiting_ack.
+        // Nor may an older attempt's answer end the wait for a newer one.
         if !pending.reported && !newer_waiting {
             self.timer_saving(&pending.chat, false);
+            self.timer_answer(&pending.chat, error.map(|_| TimerFailure::Refused));
         }
         if let Some(error) = error {
             if !pending.reported {
@@ -241,6 +271,9 @@ impl Worker {
         for awaiting in self.awaiting_ack.values() {
             if let AwaitingAck::Timer(timer) = awaiting {
                 self.timer_saving(&timer.chat, false);
+                if !timer.reported {
+                    self.timer_answer(&timer.chat, Some(TimerFailure::Offline));
+                }
             }
         }
     }
@@ -274,6 +307,7 @@ impl Worker {
                 pending.deadline = now + TIMER_LATE_ACK_PATIENCE;
             }
             self.timer_saving(&chat, false);
+            self.timer_answer(&chat, Some(TimerFailure::Refused));
             self.emit(Event::Error(
                 "Could not change disappearing messages.".to_owned(),
             ));
@@ -1515,5 +1549,75 @@ mod tests {
             .filter(|message| matches!(message.content, Content::DisappearingTimer { .. }))
             .count();
         assert_eq!(notices, 2, "id-less changes do not overwrite each other");
+    }
+
+    /// Each way a direct change ends gives one answer, and a late or an older
+    /// one none.
+    #[tokio::test]
+    async fn timer_answer_on_every_end() {
+        let answers = |events: &std::sync::mpsc::Receiver<Event>| -> Vec<Option<TimerFailure>> {
+            events
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::TimerAnswer { failure, .. } => Some(failure),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (mut worker, events, _inbox, _wa) = worker();
+        worker.ensure_chat(PEER, None);
+        let session = worker.account_session;
+        let sent = |id: &str| Command::TimerSet {
+            chat: PEER.into(),
+            session,
+            seconds: 86_400,
+            result: Ok((id.into(), 100)),
+        };
+        worker
+            .handle_command(Command::SetDisappearingTimer {
+                chat: PEER.into(),
+                seconds: 86_400,
+            })
+            .await;
+        assert_eq!(answers(&events), [Some(TimerFailure::Offline)]);
+
+        worker.handle_command(sent("ok")).await;
+        worker.resolve_timer_ack("ok", None);
+        worker.handle_command(sent("nack")).await;
+        worker.resolve_timer_ack("nack", Some("500"));
+        assert_eq!(answers(&events), [None, Some(TimerFailure::Refused)]);
+
+        worker.handle_command(sent("late")).await;
+        if let Some(AwaitingAck::Timer(pending)) = worker.awaiting_ack.get_mut("late") {
+            pending.deadline = Instant::now() - Duration::from_secs(1);
+        }
+        worker.expire_timer_acks();
+        worker.clear_timer_saving();
+        worker.resolve_timer_ack("late", None);
+        assert_eq!(answers(&events), [Some(TimerFailure::Refused)]);
+
+        worker.handle_command(sent("older")).await;
+        worker.handle_command(sent("newer")).await;
+        worker.resolve_timer_ack("older", Some("500"));
+        assert!(answers(&events).is_empty());
+        worker.clear_timer_saving();
+        assert_eq!(answers(&events), [Some(TimerFailure::Offline)]);
+
+        worker
+            .handle_command(Command::TimerSet {
+                chat: PEER.into(),
+                session,
+                seconds: 0,
+                result: Err("boom".into()),
+            })
+            .await;
+        assert_eq!(answers(&events), [Some(TimerFailure::Refused)]);
+    }
+
+    #[test]
+    fn a_groups_refusal_is_the_admins() {
+        assert_eq!(group_failure(Failure::Refused), TimerFailure::NotAdmin);
+        assert_eq!(group_failure(Failure::Offline), TimerFailure::Offline);
+        assert_eq!(group_failure(Failure::Timeout), TimerFailure::Refused);
     }
 }
