@@ -321,6 +321,40 @@ pub struct Chat {
     pub unread_mention: Option<String>,
     /// This chat's own voice message speed; `None` follows Settings.
     pub voice_speed: Option<f32>,
+    /// What the server says of a channel; `None` for any other chat, and
+    /// until the first list of followed channels.
+    pub channel: Option<ChannelInfo>,
+}
+
+/// A channel as the server's list of followed ones has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelInfo {
+    /// Whether the last list had it.
+    pub followed: bool,
+    /// `None` when the server gave no count, or 0.
+    pub followers: Option<u64>,
+    pub verified: bool,
+    /// The end of its public link.
+    pub invite_code: Option<String>,
+    pub role: ChannelRole,
+    /// Neither suspended nor deleted.
+    pub active: bool,
+    pub gap: Option<ChannelGap>,
+}
+
+/// Posts that are missing between the newest stored ones and the older ones:
+/// those before server number `before`, down to the time `floor_s`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelGap {
+    pub before: u64,
+    pub floor_s: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelRole {
+    Follower,
+    Admin,
+    Creator,
 }
 
 /// A group's permissions and admins, as its metadata says. Kept in the
@@ -415,6 +449,7 @@ impl Chat {
             notification_sound: None,
             unread_mention: None,
             voice_speed: None,
+            channel: None,
         }
     }
 

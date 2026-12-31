@@ -44,6 +44,7 @@ mod blocking;
 mod bot_replies;
 mod calls;
 mod channel_pictures;
+pub mod channels;
 mod chat_export;
 pub mod chat_lock;
 mod contact_cards;
@@ -1194,6 +1195,7 @@ pub async fn run(
         older_warned: HashSet::new(),
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
+        channels: Default::default(),
         sticker_fetches: HashSet::new(),
         sticker_downloads: HashSet::new(),
         recent_hashes: HashMap::new(),
@@ -1354,6 +1356,7 @@ pub async fn run(
                 worker.refresh_legacy_preferences();
                 worker.expire_older_requests();
                 worker.retry_avatars();
+                worker.renew_channel_watches();
                 worker.pump_group_info();
                 worker.pump_favorite_stickers();
                 worker.resume_sticker_fetches();
@@ -1914,6 +1917,8 @@ struct Worker {
     pending_avatars: HashMap<(String, bool), u32>,
     /// Followed channels' pictures, which no profile-picture lookup finds.
     channel_pictures: channel_pictures::ChannelPictures,
+    /// Pages, live counts and mutes of channels.
+    channels: channels::Channels,
     /// Active recent-sticker downloads by hash.
     sticker_fetches: HashSet<String>,
     /// Active chat-sticker downloads by chat and message id.
@@ -3843,6 +3848,7 @@ impl Worker {
     async fn stop_bot(&mut self) {
         self.blocklist.invalidate();
         self.client = None;
+        self.channels.reconnect();
         // A batch still going belongs to the session that was sending it, and
         // every send is its own task: one can report its tick after this
         // returns, up to the shutdown timeout. With the queue dropped the ack
@@ -4588,7 +4594,9 @@ impl Worker {
                     self.announce_presence(self.online_wanted);
                     spawn_pin_limit_check(client.clone(), self.events.clone(), self.waker.clone());
                     spawn_calling_gate_log(client.clone());
-                    let channels = self.commands.clone();
+                    self.channels.reconnect();
+                    self.renew_channel_watches();
+                    let listing = self.commands.clone();
                     let followed = client.clone();
                     self.channel_list_generation = self.channel_list_generation.wrapping_add(1);
                     let generation = self.channel_list_generation;
@@ -4597,6 +4605,7 @@ impl Worker {
                         // chat's app state, so read it from the server.
                         match followed.newsletter().list_subscribed().await {
                             Ok(list) => {
+                                let details = list.iter().map(channels::listed).collect();
                                 let pictures = list
                                     .iter()
                                     .map(|channel| {
@@ -4620,13 +4629,17 @@ impl Worker {
                                         Some((channel.jid.to_string(), channel.muted?))
                                     })
                                     .collect();
-                                let _ = channels.send(Command::ChannelNames { generation, names });
-                                let _ = channels.send(Command::ChannelMutes(mutes));
-                                let _ = channels.send(Command::ChannelPictures(Some(pictures)));
+                                let _ = listing.send(Command::ChannelsListed {
+                                    generation,
+                                    channels: details,
+                                });
+                                let _ = listing.send(Command::ChannelNames { generation, names });
+                                let _ = listing.send(Command::ChannelMutes(mutes));
+                                let _ = listing.send(Command::ChannelPictures(Some(pictures)));
                             }
                             Err(error) => {
                                 log::debug!("followed channels not listed: {error}");
-                                let _ = channels.send(Command::ChannelPictures(None));
+                                let _ = listing.send(Command::ChannelPictures(None));
                             }
                         }
                     });
@@ -4879,6 +4892,7 @@ impl Worker {
                 }
                 self.request_group_info(&chat, true);
             }
+            E::NewsletterLiveUpdate(update) => self.channel_live_update(update),
             E::ArchiveUpdate(update) => {
                 let chat = self.canonical(&update.jid);
                 // The update can arrive before history creates the chat.
@@ -5189,6 +5203,7 @@ impl Worker {
         self.early_acks.clear();
         self.account_session = self.account_session.wrapping_add(1);
         self.group_pictures_sent.clear();
+        self.channels.forget_account();
         self.me_pn = None;
         self.me_lid = None;
         self.me_name = None;
@@ -5868,6 +5883,7 @@ impl Worker {
             push_name.as_deref(),
             poll_baseline,
         );
+        self.note_channel_post(&chat, &id, info.newsletter_server_id);
         if sent_elsewhere {
             self.settle_early_receipts(&chat, &id);
         }
@@ -6508,9 +6524,13 @@ impl Worker {
             self.watch_for_answer(&message.chat, &message.id);
         }
         self.retire_local_call_twins(&message);
-        if existing
-            .as_ref()
-            .is_none_or(|existing| existing.content != message.content)
+        let channel = channels::is_channel(&chat);
+        // A page answers with its posts itself.
+        let paged = self.channels.files(&chat, &message.id);
+        if !paged
+            && existing
+                .as_ref()
+                .is_none_or(|existing| existing.content != message.content)
         {
             self.media_changed(
                 &chat,
@@ -6525,6 +6545,7 @@ impl Worker {
         // theirs. A duplicate delivery or one older than the archiving does
         // not bring the chat back.
         if is_new
+            && !channel
             && !self.keeps_chats_archived()
             && let Err(error) = self
                 .archive
@@ -6534,14 +6555,12 @@ impl Worker {
         }
         // The phone may have read it, and reacted, before it reached us.
         let read_on_phone = self.settle_early_events(&chat, &message.id);
+        let read_through = self.archive.read_through(&chat).ok().flatten();
         let unread = is_new
             && !message.from_me
             && !read_on_phone
-            && self
-                .archive
-                .read_through(&chat)
-                .ok()
-                .flatten()
+            && self.channels.may_be_unread(&chat, read_through)
+            && read_through
                 // A new live message may share the read message's second. Its
                 // distinct id already passed the duplicate check above.
                 .is_none_or(|through| message.timestamp >= through);
@@ -6556,6 +6575,9 @@ impl Worker {
             // A reply sent from the phone/another companion reads the preceding
             // conversation there. Replayed replies cannot clear newer arrivals.
             let _ = self.archive.mark_read_to(&chat, &message.id);
+        }
+        if paged {
+            return;
         }
         let mut stored = self
             .archive
@@ -6575,7 +6597,7 @@ impl Worker {
         // The queue is a snapshot of the chat list. A chat outside it that has
         // just become active has to be able to join, or the ten most recently
         // active chats stay the ones that were active when it was read.
-        if !self.prefetch.holds(&chat) {
+        if !channel && !self.prefetch.holds(&chat) {
             self.prefetch.touch();
         }
         self.emit_chat(&chat);
@@ -9302,7 +9324,11 @@ impl Worker {
                 }
             }
             Command::LeaveGroup { chat, archive } => {
-                self.leave_group(chat, archive).await;
+                if channels::is_channel(&chat) {
+                    self.leave_channel(chat, archive);
+                } else {
+                    self.leave_group(chat, archive).await;
+                }
             }
             Command::SetArchived(chat, archived) => {
                 self.archive_on_phone(&chat, archived);
@@ -9482,6 +9508,10 @@ impl Worker {
             }
             Command::ChannelMutes(mutes) => {
                 for (chat, muted) in mutes {
+                    // What the owner just chose is on its way there.
+                    if self.channels.mute_pending(&chat) {
+                        continue;
+                    }
                     let Ok(Some(known)) = self.archive.chat(&chat) else {
                         continue;
                     };
@@ -9517,21 +9547,13 @@ impl Worker {
                 at,
                 success,
             } => self.favorites_sent(through, at, success),
+            Command::SetMuted(chat, until) if channels::is_channel(&chat) => {
+                self.mute_channel(chat, until);
+            }
             Command::SetMuted(chat, until) => {
                 let _ = self.archive.set_muted(&chat, until);
                 self.emit_chat(&chat);
-                let channel = chat.ends_with("@newsletter");
                 self.tell_phone(&chat, move |client, jid| async move {
-                    // A channel also keeps its own mute on the server, which
-                    // WhatsApp Web toggles as the channel's Mute.
-                    if channel
-                        && let Err(error) = client
-                            .newsletter()
-                            .set_admin_mute(&jid, until.is_some())
-                            .await
-                    {
-                        log::debug!("channel mute not sent: {error}");
-                    }
                     match until {
                         None => client.chat_actions().unmute_chat(&jid).await,
                         Some(0) => client.chat_actions().mute_chat(&jid).await,
@@ -9545,6 +9567,35 @@ impl Worker {
                     .map_err(|error| error.to_string())
                 });
             }
+            Command::ChannelMuteSettled { attempt, ok } => self.channel_mute_settled(attempt, ok),
+            Command::ChannelsListed {
+                generation,
+                channels,
+            } => self.channels_listed(generation, &channels),
+            Command::FetchChannelPage {
+                chat,
+                before,
+                request,
+            } => self.fetch_channel_page(chat, before, request),
+            Command::ChannelPageFetched {
+                chat,
+                before,
+                request,
+                connection,
+                result,
+            } => self.channel_page_fetched(chat, before, request, connection, result),
+            Command::WatchChannel { chat, watch } => self.watch_channel(chat, watch),
+            Command::ChannelWatchStarted {
+                chat,
+                connection,
+                seconds,
+            } => self.channel_watch_started(&chat, connection, seconds),
+            Command::ChannelLeaveSettled {
+                chat,
+                archive,
+                session,
+                left,
+            } => self.channel_leave_settled(chat, archive, session, left),
             Command::CreateLabel { name, color_hex } => self.create_label(name, color_hex),
             Command::UpdateLabel {
                 id,
@@ -10176,65 +10227,37 @@ impl Worker {
     /// API. Leaving does not delete anything here: the chat stays with its
     /// messages, and only stops accepting new ones.
     async fn leave_group(&mut self, chat: ChatId, archive: bool) {
-        let channel = chat.ends_with("@newsletter");
-        if !channel && ChatKind::from_id(&chat) != ChatKind::Group {
+        if ChatKind::from_id(&chat) != ChatKind::Group {
             return;
         }
         // Leaving is a phone action. Without a connection nothing is changed
         // here, so a later reconnect does not leave a chat that still counts
         // us as a member.
         let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
-            self.emit(Event::Error(if channel {
-                "Could not leave the channel.".into()
-            } else {
-                "Could not leave the group.".into()
-            }));
-            self.emit_chat(&chat);
-            self.group_left(chat, channel, Err(Failure::Offline));
-            return;
+            return self.group_not_left(chat, Failure::Offline);
         };
-        // The words for the log, and what a group's window is told.
-        let result = if channel {
-            client
-                .newsletter()
-                .leave(&jid)
-                .await
-                .map_err(|error| (error.to_string(), Failure::Failed))
-        } else {
-            client
-                .groups()
-                .leave(jid)
-                .await
-                .map_err(|error| (error.to_string(), group_admin::failure_of(&error)))
-        };
-        if let Err((error, failure)) = result {
-            if channel {
-                log::warn!("could not leave channel: {error}");
-            } else {
-                log::warn!("could not leave group: {error}");
-            }
-            self.emit(Event::Error(if channel {
-                "Could not leave the channel.".into()
-            } else {
-                "Could not leave the group.".into()
-            }));
-            // The chat goes back to what the archive says, which rolls back
-            // the optimistic mark the interface made when the menu was used.
-            self.emit_chat(&chat);
-            self.group_left(chat, channel, Err(failure));
-            return;
+        if let Err(error) = client.groups().leave(jid).await {
+            log::warn!("could not leave group: {error}");
+            return self.group_not_left(chat, group_admin::failure_of(&error));
         }
         self.finish_leave(&chat, archive);
-        self.group_left(chat, channel, Ok(()));
+        self.emit(Event::GroupLeft {
+            chat,
+            result: Ok(()),
+        });
     }
 
-    fn group_left(&self, chat: ChatId, channel: bool, result: Result<(), Failure>) {
-        if !channel {
-            self.emit(Event::GroupLeft { chat, result });
-        }
+    fn group_not_left(&self, chat: ChatId, failure: Failure) {
+        self.emit(Event::Error("Could not leave the group.".into()));
+        // The chat goes back to what the archive says, which rolls back the
+        // optimistic mark the interface made when the menu was used.
+        self.emit_chat(&chat);
+        self.emit(Event::GroupLeft {
+            chat,
+            result: Err(failure),
+        });
     }
 
-    /// Marks the chat as one we can no longer post in, once the phone agreed.
     fn finish_leave(&mut self, chat: &str, archive: bool) {
         // Any metadata already in flight belongs to the state before this.
         *self.leave_generation.entry(chat.to_owned()).or_default() += 1;
@@ -22428,6 +22451,7 @@ mod receipt_tests {
             older_warned: HashSet::new(),
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
+            channels: Default::default(),
             sticker_fetches: HashSet::new(),
             sticker_downloads: HashSet::new(),
             recent_hashes: HashMap::new(),

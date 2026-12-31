@@ -15,6 +15,8 @@ use crate::model::{
 mod broadcast_lists;
 pub use broadcast_lists::Adopted;
 mod calls;
+mod channels;
+pub use channels::{ListedChannel, PostCounts};
 pub mod chat_export;
 pub use calls::CALL_LOG_LIMIT;
 mod drafts;
@@ -245,6 +247,11 @@ const CHAT_COLUMNS: &str =
                     c.info_locked, c.group_admin, c.group_description, c.voice_speed,
                     c.group_settings";
 
+/// [`CHAT_COLUMNS`], and what the server says of a channel.
+fn chat_columns() -> String {
+    format!("{CHAT_COLUMNS}, {}", channels::DETAILS_COLUMN)
+}
+
 /// Adds columns introduced after the initial schema when missing.
 const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("message_removals", "account", "TEXT NOT NULL DEFAULT ''"),
@@ -403,6 +410,7 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         group_settings: row
             .get::<_, Option<String>>(27)?
             .and_then(|settings| serde_json::from_str(&settings).ok()),
+        channel: channels::info_from(row.get(28)?),
     })
 }
 
@@ -625,6 +633,7 @@ impl Archive {
         connection.execute_batch(favorites::SCHEMA)?;
         connection.execute_batch(stars::SCHEMA)?;
         connection.execute_batch(pins::SCHEMA)?;
+        connection.execute_batch(channels::SCHEMA)?;
         for (table, column, definition) in MIGRATIONS {
             let exists = connection
                 .prepare(&format!("PRAGMA table_info({table})"))?
@@ -1136,7 +1145,8 @@ impl Archive {
     /// Returns all chats with their latest message, newest first.
     pub fn chats(&self) -> Result<Vec<Chat>> {
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {CHAT_COLUMNS} {CHAT_JOIN} ORDER BY c.last_activity DESC"
+            "SELECT {} {CHAT_JOIN} ORDER BY c.last_activity DESC",
+            chat_columns()
         ))?;
         let rows = statement.query_map([], chat_from_row)?;
         rows.collect()
@@ -1144,7 +1154,8 @@ impl Archive {
 
     pub fn chat(&self, id: &str) -> Result<Option<Chat>> {
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {CHAT_COLUMNS} {CHAT_JOIN} WHERE c.id = ?1"
+            "SELECT {} {CHAT_JOIN} WHERE c.id = ?1",
+            chat_columns()
         ))?;
         statement.query_row(params![id], chat_from_row).optional()
     }
@@ -2385,6 +2396,7 @@ impl Archive {
             .execute("DELETE FROM chats WHERE id = ?1", params![chat])?
             > 0;
         self.purge_chat_rows(chat)?;
+        self.forget_channel(chat)?;
         Ok(Removed { existed, media })
     }
 
@@ -2416,6 +2428,7 @@ impl Archive {
             "drafts",
             "outbox",
             "stars",
+            "channel_posts",
         ] {
             self.connection.execute(
                 &format!("DELETE FROM {table} WHERE chat = ?1"),
