@@ -23,6 +23,7 @@ pub(crate) mod sticker_import;
 mod sticker_maker;
 pub(crate) mod sticker_store;
 mod worker;
+pub use worker::channels::MuteAttempt;
 pub use worker::chat_lock::LockAttempt;
 pub use worker::{PINNED_CHATS, PLUS_PINNED_CHATS, host_owned_presence};
 
@@ -1219,6 +1220,50 @@ pub enum Command {
         request: u64,
         result: Result<(), ()>,
     },
+    /// Asks the server for a channel's posts: the newest, or those before
+    /// the server number `before`. Answered by `Event::ChannelPage`.
+    FetchChannelPage {
+        chat: ChatId,
+        before: Option<u64>,
+        request: u64,
+    },
+    /// Internal: the server answered `FetchChannelPage`.
+    ChannelPageFetched {
+        chat: ChatId,
+        before: Option<u64>,
+        request: u64,
+        connection: u64,
+        result: Result<Vec<whatsapp_rust::features::NewsletterMessage>, ()>,
+    },
+    /// Keeps a channel's counts live while its feed is on screen, and sends
+    /// the stored ones at once.
+    WatchChannel {
+        chat: ChatId,
+        watch: bool,
+    },
+    /// Internal: for how long the server sends a channel's counts.
+    ChannelWatchStarted {
+        chat: ChatId,
+        connection: u64,
+        seconds: Option<u64>,
+    },
+    /// Internal: the followed channels as the server lists them.
+    ChannelsListed {
+        generation: u64,
+        channels: Vec<crate::archive::ListedChannel>,
+    },
+    /// Internal: WhatsApp took a channel's mute, or did not in time.
+    ChannelMuteSettled {
+        attempt: MuteAttempt,
+        ok: bool,
+    },
+    /// Internal: whether the account left the channel.
+    ChannelLeaveSettled {
+        chat: ChatId,
+        archive: bool,
+        session: u64,
+        left: bool,
+    },
     /// Leaves a group or channel. `archive` also hides the chat in Archived.
     LeaveGroup {
         chat: ChatId,
@@ -2034,7 +2079,31 @@ pub enum Event {
         change: GroupChange,
         result: Result<(), crate::group_admin::Failure>,
     },
-    /// What became of leaving a group. A channel has no such answer.
+    /// What became of `Command::FetchChannelPage`. The posts it filed or
+    /// changed travel here, never as `Messages`.
+    ChannelPage {
+        chat: ChatId,
+        request: u64,
+        messages: Vec<Message>,
+        result: Result<PageSummary, PageFailure>,
+    },
+    /// Counts of some of a channel's posts.
+    ChannelCounts {
+        chat: ChatId,
+        counts: Vec<crate::archive::PostCounts>,
+    },
+    /// What became of `Command::SetMuted` for a channel.
+    ChannelMuteFinished {
+        chat: ChatId,
+        muted: bool,
+        failure: Option<ChannelFailure>,
+    },
+    /// What became of leaving a channel.
+    ChannelLeft {
+        chat: ChatId,
+        failure: Option<ChannelFailure>,
+    },
+    /// What became of leaving a group. A channel has `ChannelLeft`.
     GroupLeft {
         chat: ChatId,
         result: Result<(), crate::group_admin::Failure>,
@@ -2072,6 +2141,34 @@ pub enum Event {
 
 /// The notice for chats shown before their locks are known.
 pub const LOCKS_UNCONFIRMED: &str = "Couldn't confirm which chats are locked on your phone yet. Chats locked there may appear until they sync.";
+
+/// What a page of a channel's posts brought.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageSummary {
+    /// Posts that were not stored before.
+    pub added: u32,
+    /// Whether it joins what was stored.
+    pub reached: bool,
+    /// Whether the channel has nothing older.
+    pub end: bool,
+    /// The page's lowest server number, to ask for the one before it.
+    pub oldest: Option<u64>,
+    /// What is still missing after it.
+    pub gap: Option<crate::model::ChannelGap>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFailure {
+    Offline,
+    Failed,
+}
+
+/// Why a channel was not muted, or not left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelFailure {
+    Offline,
+    Refused,
+}
 
 /// How locking or unlocking a chat ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

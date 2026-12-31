@@ -4319,6 +4319,10 @@ impl App {
             | Event::JoinRequests { .. }
             | Event::JoinRequestsAnswered { .. }
             | Event::JoinRequestsChanged { .. }
+            | Event::ChannelPage { .. }
+            | Event::ChannelCounts { .. }
+            | Event::ChannelMuteFinished { .. }
+            | Event::ChannelLeft { .. }
             | Event::LockAnswer { .. }
             | Event::TimerAnswer { .. }
             | Event::DefaultTimer { .. }
