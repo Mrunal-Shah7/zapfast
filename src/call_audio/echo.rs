@@ -195,6 +195,14 @@ fn settings(stages: Stages) -> ChainSettings {
     settings
 }
 
+/// Where the canceller learns how long the path from the speaker to the microphone is.
+pub(crate) enum Delay {
+    /// From the microphone's clock, if it has one, and the speaker stream's own.
+    Devices(Option<fastframe_audio::Clock>),
+    /// Somebody else has the devices and says it, in milliseconds.
+    Told(Arc<AtomicU32>),
+}
+
 /// One microphone stream's canceller: it processes the microphone at [`RATE`], [`CHUNK`] samples
 /// at a time, against whatever the call's speaker played since the chunk before.
 pub(crate) struct Canceller {
@@ -206,8 +214,7 @@ pub(crate) struct Canceller {
     /// The far end's samples at [`RATE`] not yet a whole chunk.
     render: [f32; CHUNK],
     filled: usize,
-    /// The microphone's clock, for its latency.
-    input: Option<fastframe_audio::Clock>,
+    delay: Delay,
     /// The reference's and the microphone's energy since the last report, for the log's levels.
     reference: Level,
     capture: Level,
@@ -254,22 +261,35 @@ impl Canceller {
         stages: Stages,
     ) -> Self {
         Self {
-            chain: Chain::new(&settings(stages)),
-            far_end,
-            generation: 0,
-            down: Downsampler::new(RATE),
-            render: [0.0; CHUNK],
-            filled: 0,
-            input,
-            reference: Level::default(),
-            capture: Level::default(),
             dump: match stages {
                 Stages::All => super::dump::AudioDump::from_environment(),
                 #[cfg(test)]
                 Stages::EchoOnly => None,
             },
+            ..Self::with(far_end, Delay::Devices(input), &settings(stages))
+        }
+    }
+
+    /// One whose stages and delay are told apart; its sound is never saved.
+    pub(crate) fn with(far_end: FarEnd, delay: Delay, settings: &ChainSettings) -> Self {
+        Self {
+            chain: Chain::new(settings),
+            far_end,
+            generation: 0,
+            down: Downsampler::new(RATE),
+            render: [0.0; CHUNK],
+            filled: 0,
+            delay,
+            reference: Level::default(),
+            capture: Level::default(),
+            dump: None,
             fed: 0,
         }
+    }
+
+    /// Goes on with other stages, which learn the room anew.
+    pub(crate) fn replace_chain(&mut self, settings: &ChainSettings) {
+        self.chain = Chain::new(settings);
     }
 
     /// Takes the far end's echo out of one chunk of the microphone, in place.
@@ -290,10 +310,13 @@ impl Canceller {
     /// Feeds the canceller everything the speaker played since the last chunk, and says how long
     /// the device path between the two is, as the devices report it, in milliseconds.
     fn listen(&mut self) -> i32 {
-        let input_ms = self
-            .input
-            .as_ref()
-            .map_or(0, |clock| clock.latency().as_millis());
+        let input_ms = match &self.delay {
+            Delay::Devices(clock) => clock
+                .as_ref()
+                .map_or(0, |clock| clock.latency().as_millis()),
+            // The speaker's stream has no clock then: this is the whole way.
+            Delay::Told(delay_ms) => u128::from(delay_ms.load(Ordering::Relaxed)),
+        };
         let far_end = self.far_end.clone();
         let mut current = far_end.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(played) = current.as_mut() else {
@@ -373,7 +396,7 @@ impl Canceller {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::audio::Monitor;
 
@@ -391,7 +414,7 @@ mod tests {
 
     /// Something shaped like speech: noise coloured by a two-pole resonance with a pitched buzz
     /// under it, in syllables of about a fifth of a second with pauses between words.
-    fn speech(seconds: f32, seed: u64, pitch: f32) -> Vec<f32> {
+    pub(in crate::call_audio) fn speech(seconds: f32, seed: u64, pitch: f32) -> Vec<f32> {
         let count = (seconds * RATE as f32) as usize;
         let mut noise = Noise(seed);
         let (mut y1, mut y2) = (0.0_f32, 0.0_f32);
@@ -420,7 +443,7 @@ mod tests {
 
     /// The far end as the microphone hears it from the speaker: delayed, quieter, with a room's
     /// first reflections.
-    fn room(far: &[f32], delay: usize) -> Vec<f32> {
+    pub(in crate::call_audio) fn room(far: &[f32], delay: usize) -> Vec<f32> {
         let taps = [(0, 0.5_f32), (48, 0.2), (112, -0.12), (300, 0.05)];
         (0..far.len())
             .map(|index| {
