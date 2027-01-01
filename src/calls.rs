@@ -489,10 +489,14 @@ fn missing_audio_device(microphone: Option<&str>, speaker: Option<&str>) -> Opti
 /// already moves its other device discovery to `spawn_blocking` for exactly this reason: a slow or
 /// wedged audio stack would otherwise hold up message handling and signaling while a call starts.
 /// The microphone and speaker names are cloned in, so nothing borrowed crosses the thread.
-async fn missing_audio_device_off_thread(
+pub(crate) async fn missing_audio_device_off_thread(
     microphone: Option<String>,
     speaker: Option<String>,
 ) -> Option<&'static str> {
+    // The app has the devices, and ends the call itself if it cannot open them.
+    if crate::call_audio::seam::installed().is_some() {
+        return None;
+    }
     tokio::task::spawn_blocking(move || {
         missing_audio_device(microphone.as_deref(), speaker.as_deref())
     })
@@ -1618,8 +1622,32 @@ impl std::error::Error for Cancelled {}
 /// group has no call button, a call link is not joined, and an incoming group call does not take
 /// the screen: the window only says who is calling and to answer on the phone, and sends WhatsApp
 /// nothing, so the phone keeps ringing. Both ways stay compiled and tested.
+///
+/// Off in the core-only build: the Android app has no group call screen yet.
 /// Read it through [`group_calls_enabled`], which tests can override on their own thread.
-pub const GROUP_CALLS_ENABLED: bool = true;
+pub const GROUP_CALLS_ENABLED: bool = cfg!(feature = "desktop");
+
+/// Whether a 1:1 video call rings here. The core-only build has no video yet, and answering one as
+/// a voice call would not be what either side asked for, so it rings on the phone only.
+pub const VIDEO_CALLS_RING_HERE: bool = cfg!(feature = "desktop");
+
+/// Whether a second call, while one is up here, goes on ringing on the phone. The desktop refuses
+/// it to the caller, which stops it on every device.
+pub const BUSY_RINGS_ON_PHONE_ONLY: bool = cfg!(not(feature = "desktop"));
+
+/// Why [`crate::backend::Command::StartCall`] placed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallRefusal {
+    /// The contact is blocked.
+    Blocked,
+    /// A call is up already.
+    Busy,
+    /// Neither a person nor a group that can be called from here.
+    NotOneToOne,
+    NotConnected,
+    /// Placing it went wrong; the log says how.
+    Failed,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -5748,6 +5776,26 @@ pub(crate) mod test_offers {
             .av_upgradable(false)
             .rekey_requested(false)
             .participants(participants)
+            .build()
+    }
+
+    /// A person's offer, under a call id of its own.
+    pub fn direct_offer(call_id: &str, video: bool) -> IncomingCall {
+        IncomingCall::builder()
+            .from("15550002222:3@s.whatsapp.net".parse().unwrap())
+            .stanza_id("STANZA".to_owned())
+            .offline(false)
+            .action(CallAction::Offer {
+                call_id: call_id.to_owned(),
+                call_creator: "15550002222@s.whatsapp.net".parse::<Jid>().unwrap(),
+                caller_pn: None,
+                caller_country_code: None,
+                device_class: None,
+                joinable: false,
+                is_video: video,
+                audio: Vec::new(),
+                group_jid: None,
+            })
             .build()
     }
 

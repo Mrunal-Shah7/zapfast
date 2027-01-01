@@ -783,6 +783,9 @@ pub enum Command {
     HangupCall,
     /// Mutes or unmutes the current call's microphone through the engine.
     SetCallMuted(bool),
+    /// Whether incoming calls ring on this device, as they do at first. Off, every offer is told of
+    /// as [`Event::PhoneOnlyCall`] and nothing goes back to WhatsApp, so the phone keeps ringing.
+    SetCallRinging(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
     /// Rebinds the current call's microphone; `None` is the system default.
@@ -2014,10 +2017,18 @@ pub enum Event {
     },
     /// The current call changed state. The UI renders this and nothing else.
     Call(Box<crate::calls::CallUpdate>),
-    /// A group call ZapFast cannot join while [`crate::calls::GROUP_CALLS_ENABLED`] is off:
-    /// ringing (`phase` is `Incoming`), so the window says who is calling and to answer on the
-    /// phone, or over, so that word is taken back. It never takes the call screen.
+    /// A call that rings on the phone only, such as a group call ZapFast cannot join while
+    /// [`crate::calls::GROUP_CALLS_ENABLED`] is off: ringing (`phase` is `Incoming`), so the window
+    /// says who is calling and to answer on the phone, or over, so that word is taken back. It
+    /// never takes the call screen.
     PhoneOnlyCall(Box<crate::calls::CallUpdate>),
+    /// [`Command::StartCall`] placed nothing, and why. It comes before the call's own end, and
+    /// while privacy is being recovered too, when that end is held back.
+    #[cfg(not(feature = "desktop"))]
+    CallRefused {
+        generation: u64,
+        refusal: crate::calls::CallRefusal,
+    },
     /// The devices the call screen can offer.
     CallDevices(Box<crate::calls::DeviceList>),
     /// The account's call entries, newest first, for the Calls page.
