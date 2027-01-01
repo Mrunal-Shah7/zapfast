@@ -1822,7 +1822,9 @@ mod tests {
         worker
             .start_call("15550002222@s.whatsapp.net".to_owned(), false, 1, cancel)
             .await;
-        assert!(events.try_iter().any(|event| matches!(
+        // All of it: the refused call's own end comes after the words.
+        let told: Vec<Event> = events.try_iter().collect();
+        assert!(told.iter().any(|event| matches!(
             event,
             Event::Error(words) if words == "ZapFast is not connected to WhatsApp"
         )));
