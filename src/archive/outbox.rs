@@ -110,6 +110,31 @@ impl Archive {
         )?;
         Ok(())
     }
+
+    /// Gives up everything that was on its way to WhatsApp or waited for it:
+    /// own messages without an answer end as failed, and no read mark,
+    /// deletion or favorite is sent later. What the owner deleted stays
+    /// deleted. Returns how many messages had not been sent.
+    pub fn settle_unsent(&self) -> Result<usize> {
+        let batch = super::Batch::begin(&self.connection)?;
+        let failed = batch.execute(
+            "UPDATE messages SET status = ?1 WHERE from_me = 1 AND status = ?2",
+            params![
+                super::status_rank(crate::model::Delivery::Failed),
+                super::status_rank(crate::model::Delivery::Pending)
+            ],
+        )?;
+        batch.execute_batch(
+            "DELETE FROM outbox;
+             UPDATE chats SET pending_read = NULL, pending_unread = NULL
+                 WHERE pending_read IS NOT NULL OR pending_unread IS NOT NULL;
+             DELETE FROM pending_message_removals WHERE confirmed = 0;
+             DELETE FROM favorite_changes;
+             UPDATE favorite_stickers SET pushed = 1 WHERE pushed = 0;",
+        )?;
+        batch.commit()?;
+        Ok(failed)
+    }
 }
 
 #[cfg(test)]

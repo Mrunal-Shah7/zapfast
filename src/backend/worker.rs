@@ -59,6 +59,7 @@ mod favorite_chats;
 mod group_admin;
 mod interactive;
 mod join_requests;
+mod kept;
 mod limit_sharing;
 mod link_preview;
 mod link_preview_setting;
@@ -83,6 +84,7 @@ use super::{
 use crate::app::PAGE;
 use crate::archive::Archive;
 use crate::archive::chat_export::ExportError;
+use crate::backend::{ProfileChange, ProfileOutcome};
 use crate::group_admin::Failure;
 use crate::model::UploadGate;
 use crate::model::{
@@ -1145,6 +1147,9 @@ pub async fn run(
         archive,
         client: None,
         handle: None,
+        keeps_chats: cfg!(not(feature = "desktop")),
+        local: super::LocalData::Empty,
+        other_number: None,
         call: None,
         phone_only_calls: Vec::new(),
         calls_ring: true,
@@ -1269,7 +1274,10 @@ pub async fn run(
     // file never is: a favourite fetched when the process died would
     // otherwise stay there forever, this folder having no other sweep.
     discard_attachment_staging(&worker.dirs.saved_sticker_dir());
-    worker.start_bot().await;
+    if worker.begin_local_data().await {
+        worker.start_bot().await;
+    }
+    worker.say_keeps_archived();
     let mut wa_events = wa_events;
     let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
     'commands: loop {
@@ -1355,6 +1363,7 @@ pub async fn run(
             }
             _ = tick.tick() => {
                 worker.watch_link();
+                worker.expire_other_number().await;
                 worker.reveal_unconfirmed_after_grace();
                 worker.settle_presence();
                 worker.refresh_legacy_preferences();
@@ -1816,6 +1825,13 @@ struct Worker {
     archive: Archive,
     client: Option<Arc<Client>>,
     handle: Option<BotHandle>,
+    /// Whether a logout keeps the chats: core-only builds, whose app shows
+    /// them and asks before it pairs again.
+    keeps_chats: bool,
+    /// What the interface was last told this device holds.
+    local: super::LocalData,
+    /// Since when another number's link waits to be ended, over kept chats.
+    other_number: Option<Instant>,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
     me_pn: Option<String>,
     me_lid: Option<String>,
@@ -3564,7 +3580,7 @@ impl Worker {
             ]);
         let builder = match crate::proxy::for_whatsapp() {
             Some(proxy) => {
-                log::info!("connecting through the proxy {}", proxy.redacted());
+                log::info!("connecting through a proxy");
                 builder
                     .with_transport_factory(crate::proxy::ProxyTransportFactory::new(proxy))
                     .with_http_client(whatsapp_rust::http::UreqHttpClient::with_agent(
@@ -4485,6 +4501,9 @@ impl Worker {
 
     async fn handle_wa_event(&mut self, event: Arc<wa_events::Event>) {
         use wa_events::Event as E;
+        if self.other_number_event(&event).await {
+            return;
+        }
         match &*event {
             // Call signaling. An `<offer>` that should ring, and the `accept`/`reject`/`terminate`
             // that decide the call this worker already owns: the peer's answer is the only thing
@@ -4582,6 +4601,9 @@ impl Worker {
                 self.qr_ttl = None;
                 self.code_ttl = None;
                 self.pairing_phone = None;
+                if !self.pairing_confirmed(&pair.id) {
+                    return;
+                }
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
                 self.set_status(LinkStatus::Connecting);
             }
@@ -5072,6 +5094,7 @@ impl Worker {
                     Ok(unarchive) => {
                         self.phone_unarchive_chats = Some(unarchive);
                         self.phone_unarchive_unread = false;
+                        self.say_keeps_archived();
                     }
                     Err(error) => {
                         log::warn!("could not store the phone's archive setting: {error}")
@@ -5109,7 +5132,13 @@ impl Worker {
 
     /// Sends a new display name and About text; each `None` stays as it is.
     fn set_profile(&mut self, name: Option<String>, about: Option<String>) {
-        let Some(client) = self.client.clone() else {
+        let Some(client) = self.connected_client() else {
+            if name.is_some() {
+                self.profile_answer(ProfileChange::Name, ProfileOutcome::Offline);
+            }
+            if about.is_some() {
+                self.profile_answer(ProfileChange::About, ProfileOutcome::Offline);
+            }
             self.emit(Event::Error(
                 "Connect to WhatsApp to change your profile.".to_owned(),
             ));
@@ -5130,6 +5159,10 @@ impl Worker {
                         saved_name = Some(name);
                     }
                     Err(error) => {
+                        let _ = events.send(Event::ProfileAnswer {
+                            change: ProfileChange::Name,
+                            outcome: ProfileOutcome::Refused,
+                        });
                         let _ = events
                             .send(Event::Error(format!("Could not change your name: {error}")));
                     }
@@ -5140,6 +5173,10 @@ impl Worker {
                 match profile.set_status_text(&about).await {
                     Ok(()) => saved_about = Some(about),
                     Err(error) => {
+                        let _ = events.send(Event::ProfileAnswer {
+                            change: ProfileChange::About,
+                            outcome: ProfileOutcome::Refused,
+                        });
                         let _ = events.send(Event::Error(format!(
                             "Could not change your About: {error}"
                         )));
@@ -5150,8 +5187,53 @@ impl Worker {
                 let _ = commands.send(Command::ProfileSaved {
                     name: saved_name,
                     about: saved_about,
-                    picture: false,
+                    picture: None,
                 });
+            }
+            waker.wake();
+        });
+    }
+
+    /// Sends a new profile picture, or takes it away.
+    fn set_profile_picture(&mut self, jpeg: Option<Vec<u8>>) {
+        let change = if jpeg.is_some() {
+            ProfileChange::Picture
+        } else {
+            ProfileChange::RemovePicture
+        };
+        let Some(client) = self.connected_client() else {
+            self.profile_answer(change, ProfileOutcome::Offline);
+            self.emit(Event::Error(
+                "Connect to WhatsApp to change your profile picture.".to_owned(),
+            ));
+            return;
+        };
+        let commands = self.commands.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let profile = client.profile();
+            let answer = match jpeg {
+                Some(jpeg) => profile.set_profile_picture(jpeg).await,
+                None => profile.remove_profile_picture().await,
+            };
+            match answer {
+                Ok(_) => {
+                    let _ = commands.send(Command::ProfileSaved {
+                        name: None,
+                        about: None,
+                        picture: Some(change),
+                    });
+                }
+                Err(error) => {
+                    let _ = events.send(Event::ProfileAnswer {
+                        change,
+                        outcome: ProfileOutcome::Refused,
+                    });
+                    let _ = events.send(Event::Error(format!(
+                        "Could not change your profile picture: {error}"
+                    )));
+                }
             }
             waker.wake();
         });
@@ -5181,6 +5263,20 @@ impl Worker {
     }
 
     async fn on_logged_out(&mut self) {
+        if self.keeps_chats {
+            self.keep_account().await;
+            return;
+        }
+        self.end_session().await;
+        self.forget_account();
+        self.set_status(LinkStatus::LoggedOut);
+        // Recreate the store so the next connection starts linking.
+        self.start_bot().await;
+    }
+
+    /// Ends what belongs to the link: everything on its way, the generations
+    /// its answers carry, and its keys.
+    async fn end_session(&mut self) {
         self.stop_chat_export().await;
         self.stop_android_export(ExportError::Cancelled).await;
         self.contact_generation = self.contact_generation.wrapping_add(1);
@@ -5199,11 +5295,6 @@ impl Worker {
         self.sticker_retried.clear();
         self.sticker_arrivals = 0;
         self.stop_bot().await;
-        if let Err(error) = self.archive.clear() {
-            log::warn!("could not clear the archive: {error}");
-        }
-        self.lid_to_pn.clear();
-        self.contacts.clear();
         self.group_info_requested.clear();
         self.group_info_queue.clear();
         self.group_info_tries.clear();
@@ -5239,51 +5330,53 @@ impl Worker {
         self.early_acks.clear();
         self.account_session = self.account_session.wrapping_add(1);
         self.group_pictures_sent.clear();
-        self.channels.forget_account();
-        self.me_pn = None;
-        self.me_lid = None;
-        self.me_name = None;
-        self.me_about = None;
         self.qr = None;
         self.pair_code = None;
         self.qr_ttl = None;
         self.code_ttl = None;
         self.pairing_phone = None;
         self.set_syncing(false);
-        let session = self.dirs.session_db();
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut path = session.clone().into_os_string();
-            path.push(suffix);
-            let _ = std::fs::remove_file(path);
+        self.delete_session();
+        self.outbox_sending = None;
+        self.link_previews_reading = false;
+        // Reads for the unlinked account must not be answered for the next.
+        self.withheld_pages.clear();
+        self.early.clear();
+        self.privacy_attempts = 0;
+        self.privacy_recovering = false;
+        self.privacy_retry = Instant::now();
+    }
+
+    /// Clears what belongs to the account: its chats, its files and who it is.
+    fn forget_account(&mut self) {
+        if let Err(error) = self.archive.clear() {
+            log::warn!("could not clear the archive: {error}");
         }
+        self.lid_to_pn.clear();
+        self.contacts.clear();
+        self.channels.forget_account();
+        self.me_pn = None;
+        self.me_lid = None;
+        self.me_name = None;
+        self.me_about = None;
         let _ = std::fs::remove_dir_all(self.dirs.avatar_cache_dir());
         let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
         self.emit(Event::Chats(Vec::new()));
         self.emit_labels();
         self.emit(Event::Drafts(Vec::new()));
         self.emit(Event::Outbox(Vec::new()));
-        self.outbox_sending = None;
         self.privacy_ready = false;
         self.privacy_confirmed = false;
         self.privacy_snapshot = false;
+        self.privacy_reveal_at = None;
+        self.privacy_warned = false;
         self.phone_unarchive_chats = None;
         self.phone_unarchive_unread = false;
         // The next account's phone has said nothing yet.
         self.link_previews_disabled = true;
         self.link_previews_unknown = true;
-        self.link_previews_reading = false;
         self.emit(Event::LinkPreviewsDisabled(true));
-        // Reads for the unlinked account must not be answered for the next.
-        self.withheld_pages.clear();
-        self.early.clear();
-        self.privacy_reveal_at = None;
-        self.privacy_attempts = 0;
-        self.privacy_warned = false;
-        self.privacy_recovering = false;
-        self.privacy_retry = Instant::now();
-        self.set_status(LinkStatus::LoggedOut);
-        // Recreate the store so the next connection starts linking.
-        self.start_bot().await;
+        self.say_local_data(super::LocalData::Empty);
     }
 
     fn on_contact_update(&mut self, update: &wa_events::ContactUpdate) {
@@ -6505,6 +6598,7 @@ impl Worker {
                 Ok(setting) => {
                     self.phone_unarchive_chats = setting;
                     self.phone_unarchive_unread = false;
+                    self.say_keeps_archived();
                 }
                 Err(_) => return true,
             }
@@ -7795,6 +7889,14 @@ impl Worker {
 
     /// Applies a UI or task command after checking current send permissions.
     async fn handle_command(&mut self, command: Command) {
+        if self.is_kept() {
+            self.handle_while_kept(command).await;
+        } else {
+            self.run_command(command).await;
+        }
+    }
+
+    async fn run_command(&mut self, command: Command) {
         let destination = match &command {
             Command::SendText { chat, .. }
             | Command::ReplyInteractive { chat, .. }
@@ -8539,34 +8641,8 @@ impl Worker {
                     waker.wake();
                 });
             }
-            Command::SetProfilePicture(bytes) => {
-                let Some(client) = self.client.clone() else {
-                    self.emit(Event::Error(
-                        "Connect to WhatsApp to change your profile picture.".to_owned(),
-                    ));
-                    return;
-                };
-                let commands = self.commands.clone();
-                let events = self.events.clone();
-                let waker = self.waker.clone();
-                tokio::spawn(async move {
-                    match client.profile().set_profile_picture(bytes).await {
-                        Ok(_) => {
-                            let _ = commands.send(Command::ProfileSaved {
-                                name: None,
-                                about: None,
-                                picture: true,
-                            });
-                        }
-                        Err(error) => {
-                            let _ = events.send(Event::Error(format!(
-                                "Could not change your profile picture: {error}"
-                            )));
-                        }
-                    }
-                    waker.wake();
-                });
-            }
+            Command::SetProfilePicture(bytes) => self.set_profile_picture(Some(bytes)),
+            Command::RemoveProfilePicture => self.set_profile_picture(None),
             Command::SetGroupName { chat, name } => self.set_group_name(chat, name),
             Command::SetGroupDescription { chat, description } => {
                 self.set_group_description(chat, description);
@@ -8665,17 +8741,20 @@ impl Worker {
                 if let Some(name) = name {
                     let _ = self.archive.set_meta("me_name", &name);
                     self.me_name = Some(name);
+                    self.profile_answer(ProfileChange::Name, ProfileOutcome::Saved);
                 }
                 if let Some(about) = about {
                     let _ = self.archive.set_meta("me_about", &about);
                     self.me_about = Some(about).filter(|about| !about.is_empty());
+                    self.profile_answer(ProfileChange::About, ProfileOutcome::Saved);
                 }
-                if picture {
+                if let Some(change) = picture {
                     let me = self.me();
                     let _ = std::fs::remove_file(self.avatar_file(&me, false));
                     let _ = std::fs::remove_file(self.avatar_file(&me, true));
                     self.fetch_avatar(me.clone(), false);
                     self.fetch_avatar(me, true);
+                    self.profile_answer(change, ProfileOutcome::Saved);
                 }
                 self.emit(self.me_event());
             }
@@ -9750,7 +9829,14 @@ impl Worker {
                     {
                         log::warn!("the phone did not confirm the unlink: {source}");
                     }
+                    self.emit(Event::UnlinkAnswer {
+                        confirmed: matches!(
+                            report.deregistration,
+                            whatsapp_rust::DeregistrationOutcome::Confirmed
+                        ),
+                    });
                 } else {
+                    self.emit(Event::UnlinkAnswer { confirmed: false });
                     self.on_logged_out().await;
                 }
             }
@@ -9770,14 +9856,20 @@ impl Worker {
             Command::Reconnect => {
                 if let Some(client) = self.client.clone() {
                     tokio::spawn(async move { client.reconnect_immediately().await });
-                } else {
+                } else if !self.is_kept() {
                     self.start_bot().await;
                 }
             }
             Command::Relink => {
+                // Pairing is asked for, and does not begin by itself.
+                if self.is_kept() && self.client.is_none() {
+                    return;
+                }
                 self.stop_bot().await;
                 self.start_bot().await;
+                self.unlinked_without_a_client();
             }
+            Command::StartPairing => self.start_pairing().await,
             Command::Shutdown => {}
             Command::OlderSent {
                 chat,
@@ -19494,7 +19586,7 @@ mod tests {
             .handle_command(Command::ProfileSaved {
                 name: Some("Carmine".into()),
                 about: Some("Busy".into()),
-                picture: false,
+                picture: None,
             })
             .await;
         assert_eq!(worker.me_name.as_deref(), Some("Carmine"));
@@ -19509,7 +19601,7 @@ mod tests {
             .handle_command(Command::ProfileSaved {
                 name: None,
                 about: Some(String::new()),
-                picture: false,
+                picture: None,
             })
             .await;
         assert_eq!(worker.me_name.as_deref(), Some("Carmine"));
@@ -22477,6 +22569,9 @@ mod receipt_tests {
             archive: Archive::in_memory().expect("archive"),
             client: None,
             handle: None,
+            keeps_chats: false,
+            local: crate::backend::LocalData::Linked,
+            other_number: None,
             call: None,
             phone_only_calls: Vec::new(),
             calls_ring: true,

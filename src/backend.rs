@@ -947,6 +947,8 @@ pub enum Command {
     PickProfilePicture,
     /// Internal: a picked picture, cropped and encoded as JPEG.
     SetProfilePicture(Vec<u8>),
+    /// Takes the account's own profile picture away.
+    RemoveProfilePicture,
     /// Renames a group on WhatsApp, for everyone in it.
     SetGroupName {
         chat: ChatId,
@@ -1041,7 +1043,7 @@ pub enum Command {
     ProfileSaved {
         name: Option<String>,
         about: Option<String>,
-        picture: bool,
+        picture: Option<ProfileChange>,
     },
     /// Where new downloads go; `None` is the cache.
     SetDownloadFolder(Option<std::path::PathBuf>),
@@ -1372,6 +1374,9 @@ pub enum Command {
     /// Sets aside an unreadable archive and the linked session, then starts
     /// over with a new archive and a new link.
     StartOverArchive,
+    /// Begins linking while the chats of an ended link are kept
+    /// ([`LocalData::Kept`]); ignored otherwise, and while it is under way.
+    StartPairing,
     /// Whether the person is looking at ZapFast. While they are not, the
     /// linked phone keeps receiving push notifications.
     SetOnline(bool),
@@ -1593,6 +1598,23 @@ pub struct ExportDone {
 
 #[derive(Debug)]
 pub enum Event {
+    /// What this device holds: at every start before the first link status,
+    /// when a link ends, and when a pairing succeeds.
+    LocalData(LocalData),
+    /// Another number was linked over kept chats. Its link is ended, and
+    /// nothing of it was filed.
+    OtherNumber,
+    /// How a change of the account's own profile went.
+    ProfileAnswer {
+        change: ProfileChange,
+        outcome: ProfileOutcome,
+    },
+    /// `Command::Unlink` is done here; whether the phone said so too.
+    UnlinkAnswer {
+        confirmed: bool,
+    },
+    /// Whether the phone keeps chats archived; `None` until it has said.
+    PhoneKeepsArchived(Option<bool>),
     Blocklist {
         state: crate::blocking::Blocklist,
         error: Option<crate::blocking::Failure>,
@@ -2381,6 +2403,31 @@ pub enum ArchiveFailure {
     Write,
 }
 
+/// What this device holds of an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalData {
+    Linked,
+    /// Chats, and no link. With whose they are, when that is known.
+    Kept(Option<String>),
+    Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileChange {
+    Name,
+    About,
+    Picture,
+    RemovePicture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileOutcome {
+    Saved,
+    /// There is no connection; nothing was sent or kept for later.
+    Offline,
+    Refused,
+}
+
 /// Why the worker refused a send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -2399,6 +2446,8 @@ pub enum Refusal {
     ReadOnly,
     /// A contact without a name or a number, or with too many numbers.
     Invalid,
+    /// This device is not linked; its chats are only kept.
+    Unlinked,
 }
 
 /// The content of a refused send.
