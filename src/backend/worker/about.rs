@@ -1,8 +1,40 @@
-//! Asking WhatsApp for one person's About, for the Android app's contact info.
+//! Asking WhatsApp for one person's About, for the Android app's contact info,
+//! and writing the account's own.
 //!
-//! The text is another person's: it is passed on and neither stored nor logged.
+//! The text is a person's: it is never logged, and another's is not stored.
+//!
+//! WhatsApp keeps two of them: the status text of old, and the text status that
+//! its apps write and show today. Only the old one is read here: the library
+//! cannot read a text status that never expires, whose duration is -1.
 
 use super::*;
+use whatsapp_rust::ProfileError;
+use whatsapp_rust::features::TextStatusExpiry;
+
+/// What stands for none in the old text, which the server does not take empty.
+const NO_ABOUT: &str = " ";
+
+/// Writes the account's own About: as WhatsApp's apps do, which decides, and the
+/// old text with it, so that both say the same. An empty one takes it away.
+pub(super) async fn set_about(client: &Client, about: &str) -> Result<(), ProfileError> {
+    let profile = client.profile();
+    let text = about.trim();
+    if text.is_empty() {
+        profile.clear_text_status().await?;
+    } else {
+        profile
+            .set_text_status(text, None, TextStatusExpiry::Never)
+            .await?;
+    }
+    if let Err(error) = profile.set_status_text(old_text(text)).await {
+        log::warn!("the About of old stays as it was: {error}");
+    }
+    Ok(())
+}
+
+fn old_text(about: &str) -> &str {
+    if about.is_empty() { NO_ABOUT } else { about }
+}
 
 impl Worker {
     /// Every request is answered, so that the interface need not wait for nothing.
@@ -37,7 +69,7 @@ impl Worker {
     /// An answer for an account that is gone is no answer.
     pub(super) fn about_fetched(&mut self, generation: u64, id: String, about: Option<String>) {
         let about = about
-            .filter(|about| !about.is_empty())
+            .filter(|about| !about.trim().is_empty())
             .filter(|_| generation == self.contact_generation);
         self.emit(Event::About { id, about });
     }
@@ -86,7 +118,15 @@ mod tests {
         assert_eq!(abouts(fetched(3, Some("Hi")), true).await, some("Hi"));
         assert_eq!(abouts(fetched(3, None), true).await, none);
         assert_eq!(abouts(fetched(3, Some("")), true).await, none);
+        assert_eq!(abouts(fetched(3, Some(NO_ABOUT)), true).await, none);
         assert_eq!(abouts(fetched(2, Some("Hi")), true).await, none);
+    }
+
+    #[test]
+    fn none_is_a_blank_in_the_old_text_and_no_about_when_read() {
+        assert_eq!(old_text(""), NO_ABOUT);
+        assert_eq!(old_text("Busy"), "Busy");
+        assert!(NO_ABOUT.trim().is_empty() && !NO_ABOUT.is_empty());
     }
 
     #[tokio::test]
