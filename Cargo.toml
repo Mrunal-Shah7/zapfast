@@ -375,7 +375,8 @@ harness = false
 default = ["desktop"]
 desktop = ["dep:eframe", "dep:open", "dep:rfd", "dep:arboard", "dep:fastframe-tray", "dep:fastframe-shell", "dep:fastframe-titlebar", "dep:fastframe-instance", "dep:fastframe-desktop", "dep:fastframe-dock", "dep:fastframe-autostart", "dep:fastframe-notifications", "dep:fastframe-power", "dep:fastframe-update", "dep:wl-clipboard-rs", "dep:winit", "dep:tray-icon"]
 # The library without desktop UI or integration code, for embedding (Android).
-core = []
+# jiff reads the system's time zones first; its own copy is for an Android that has none to read.
+core = ["jiff/tzdb-bundle-always"]
 # Sample data, layout tests, and screenshots. Not used in release builds.
 demo = ["desktop"]
 

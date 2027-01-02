@@ -18,9 +18,12 @@ mod calls;
 mod channels;
 pub use channels::{ListedChannel, PostCounts};
 pub mod chat_export;
+mod limit_sharing;
 pub use calls::CALL_LOG_LIMIT;
 mod drafts;
 mod encryption;
+#[cfg(test)]
+pub(crate) use encryption::TEST_KEYS;
 pub use encryption::{archive_key_identity, copy_archive_key, forget_archive_key};
 mod favorites;
 pub use favorites::Favorite;
@@ -245,7 +248,7 @@ const CHAT_COLUMNS: &str =
                     c.notification_sound, c.marked_unread,
                     (SELECT f.position FROM favorites f WHERE f.chat = c.id), c.left,
                     c.info_locked, c.group_admin, c.group_description, c.voice_speed,
-                    c.group_settings";
+                    c.group_settings, c.limited";
 
 /// [`CHAT_COLUMNS`], and what the server says of a channel.
 fn chat_columns() -> String {
@@ -298,6 +301,10 @@ const MIGRATIONS: &[(&str, &str, &str)] = &[
     ("chats", "voice_speed", "REAL"),
     // A group's permissions and admins as JSON; NULL until its metadata says.
     ("chats", "group_settings", "TEXT"),
+    // Advanced chat privacy, and when a live signal last said so: NULL while
+    // only history has.
+    ("chats", "limited", "INTEGER NOT NULL DEFAULT 0"),
+    ("chats", "limit_updated_at", "INTEGER"),
     ("contacts", "first_name", "TEXT"),
     // The broadcast list a received message came through, for its receipts.
     ("messages", "broadcast_list", "TEXT"),
@@ -410,7 +417,8 @@ fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
         group_settings: row
             .get::<_, Option<String>>(27)?
             .and_then(|settings| serde_json::from_str(&settings).ok()),
-        channel: channels::info_from(row.get(28)?),
+        limited: row.get(28)?,
+        channel: channels::info_from(row.get(29)?),
     })
 }
 
@@ -1454,12 +1462,15 @@ impl Archive {
         )?;
         let changed = self.connection.execute(
             "INSERT INTO chats (id, name, kind, pinned, pinned_at, pin_updated_at,
-                muted_until, mute_updated_at, locked, lock_updated_at, archived, archive_updated_at)
+                muted_until, mute_updated_at, locked, lock_updated_at, archived, archive_updated_at,
+                limited, limit_updated_at)
              SELECT ?2, ?3, 'direct', pinned, pinned_at, pin_updated_at,
-                muted_until, mute_updated_at, locked, lock_updated_at, archived, archive_updated_at
+                muted_until, mute_updated_at, locked, lock_updated_at, archived, archive_updated_at,
+                limited, limit_updated_at
                 FROM chats WHERE id = ?1
                 AND (pin_updated_at IS NOT NULL OR mute_updated_at IS NOT NULL
-                    OR lock_updated_at IS NOT NULL OR locked OR archive_updated_at IS NOT NULL)
+                    OR lock_updated_at IS NOT NULL OR locked OR archive_updated_at IS NOT NULL
+                    OR limited OR limit_updated_at IS NOT NULL)
              ON CONFLICT(id) DO UPDATE SET
                 pinned = CASE WHEN excluded.pin_updated_at >= COALESCE(pin_updated_at, -1)
                     THEN excluded.pinned ELSE pinned END,
@@ -1476,7 +1487,12 @@ impl Archive {
                 lock_updated_at = NULLIF(MAX(COALESCE(lock_updated_at, -1), COALESCE(excluded.lock_updated_at, -1)), -1),
                 archived = CASE WHEN excluded.archive_updated_at >= COALESCE(archive_updated_at, -1)
                     THEN excluded.archived ELSE archived END,
-                archive_updated_at = NULLIF(MAX(COALESCE(archive_updated_at, -1), COALESCE(excluded.archive_updated_at, -1)), -1)",
+                archive_updated_at = NULLIF(MAX(COALESCE(archive_updated_at, -1), COALESCE(excluded.archive_updated_at, -1)), -1),
+                limited = CASE WHEN excluded.limit_updated_at >= COALESCE(limit_updated_at, -1)
+                    THEN excluded.limited
+                    WHEN limit_updated_at IS NULL AND excluded.limit_updated_at IS NULL
+                    THEN MAX(limited, excluded.limited) ELSE limited END,
+                limit_updated_at = NULLIF(MAX(COALESCE(limit_updated_at, -1), COALESCE(excluded.limit_updated_at, -1)), -1)",
             params![lid_chat, phone_chat, pn],
         )?;
         transaction.execute(

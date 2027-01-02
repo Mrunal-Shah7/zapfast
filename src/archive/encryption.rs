@@ -24,7 +24,18 @@ fn plaintext(path: &Path) -> Result<bool> {
     Ok(&header == HEADER)
 }
 
+/// Keys of archives on the disk that tests open as the app does, without a
+/// secret store: one for the whole process would be every test's.
+#[cfg(test)]
+pub(crate) static TEST_KEYS: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 pub(super) fn key_for(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
+    #[cfg(test)]
+    if let Some(key) = TEST_KEYS.lock().unwrap().get(path) {
+        return Ok(Zeroizing::new(*key));
+    }
     let parent = path.parent().context("Archive has no parent directory")?;
     fs::create_dir_all(parent)?;
     let store = platform_store()?;

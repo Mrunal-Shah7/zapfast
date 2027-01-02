@@ -4327,7 +4327,9 @@ impl App {
             | Event::TimerAnswer { .. }
             | Event::DefaultTimer { .. }
             | Event::DefaultTimerSaved { .. }
-            | Event::DefaultTimerFailed { .. } => {}
+            | Event::DefaultTimerFailed { .. }
+            | Event::ChatExportCounts { .. }
+            | Event::ChatExportUpdate { .. } => {}
             Event::Avatar { id, full, path } => {
                 // A changed picture arrives under the file name of the one it
                 // replaces, which egui would otherwise keep showing.

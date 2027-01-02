@@ -59,6 +59,7 @@ mod favorite_chats;
 mod group_admin;
 mod interactive;
 mod join_requests;
+mod limit_sharing;
 mod link_preview;
 mod link_preview_setting;
 mod link_watch;
@@ -81,6 +82,7 @@ use super::{
 };
 use crate::app::PAGE;
 use crate::archive::Archive;
+use crate::archive::chat_export::ExportError;
 use crate::group_admin::Failure;
 use crate::model::UploadGate;
 use crate::model::{
@@ -1259,6 +1261,7 @@ pub async fn run(
     worker.backfill_group_status_mentions();
     worker.backfill_interactive();
     worker.adopt_broadcast_lists();
+    worker.backfill_limited();
     worker.relocate_media();
     discard_attachment_staging(&worker.dirs.media_cache_dir());
     discard_attachment_staging(&worker.dirs.sticker_cache_dir());
@@ -1373,6 +1376,7 @@ pub async fn run(
         }
     }
     worker.stop_chat_export().await;
+    worker.stop_android_export(ExportError::Cancelled).await;
     worker.shutdown_call().await;
     worker.stop_bot().await;
 }
@@ -2119,6 +2123,8 @@ struct ParsedChat {
     muted_until: Option<Option<i64>>,
     /// `None` means the history chunk omitted lock metadata.
     locked: Option<bool>,
+    /// Advanced chat privacy, by the newest word on it in the chunk.
+    limited: Option<bool>,
     ephemeral_expiration: Option<u32>,
     ephemeral_setting_timestamp: Option<i64>,
     last_activity: i64,
@@ -2540,12 +2546,15 @@ impl Worker {
                 }
                 if removed.existed {
                     if self.archive.chat(chat).ok().flatten().is_none() {
+                        self.cancel_android_export_for(chat, ExportError::ChatGone);
                         self.cancel_archive(chat);
                         log::info!("chat removal: deleted cached chat");
                         self.emit(Event::ChatRemoved {
                             chat: chat.to_owned(),
                         });
                     } else {
+                        // As an emptied one: what is left can be exported.
+                        self.cancel_android_export_for(chat, ExportError::Cancelled);
                         log::info!("chat removal: retained messages newer than deletion boundary");
                         self.emit(Event::ChatCleared {
                             chat: chat.to_owned(),
@@ -2569,6 +2578,8 @@ impl Worker {
     /// Empties a chat through `through`; false when the archive could not.
     fn empty_chat(&mut self, chat: &str, through: i64, delete_media: bool) -> bool {
         self.cancel_chat_export_for(chat);
+        // The chat stays, and with it what there is left to export.
+        self.cancel_android_export_for(chat, ExportError::Cancelled);
         match self.archive.remove_chat_through(chat, through, false) {
             Ok(removed) => {
                 self.pending_older.remove(chat);
@@ -2679,11 +2690,17 @@ impl Worker {
             Ok(Some(mut chat)) => {
                 if chat.locked {
                     self.cancel_chat_export_for(id);
+                    self.cancel_android_export_for(id, ExportError::ChatLocked);
+                } else if chat.limited {
+                    self.cancel_android_export_for(id, ExportError::ChatLimited);
                 }
                 self.polish_chat(&mut chat);
                 self.emit(Event::ChatUpdated(Box::new(chat)));
             }
-            _ => self.cancel_chat_export_for(id),
+            _ => {
+                self.cancel_chat_export_for(id);
+                self.cancel_android_export_for(id, ExportError::ChatGone);
+            }
         }
     }
 
@@ -4284,6 +4301,12 @@ impl Worker {
                             .group_settings
                             .as_ref()
                             .is_some_and(|settings| settings.creation_read))
+                    // Nor whether Advanced chat privacy is on.
+                    && (chat.left
+                        || chat
+                            .group_settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.limit_read))
             });
             if known {
                 return;
@@ -4417,6 +4440,7 @@ impl Worker {
                             .and_then(|value| value.expiration),
                         ephemeral_setting_timestamp: None,
                         info_locked: metadata.is_locked,
+                        limited: metadata.is_limit_sharing_enabled,
                         admin,
                         subject_generation,
                         settings,
@@ -4722,6 +4746,7 @@ impl Worker {
             E::Messages(batch) => {
                 for inbound in batch.messages.iter() {
                     self.ingest(&inbound.message, &inbound.info);
+                    self.limit_by_message(&inbound.message, &inbound.info);
                 }
             }
             E::UndecryptableMessage(undecryptable) => {
@@ -4859,6 +4884,13 @@ impl Worker {
                             self.emit_chat(&chat);
                         }
                     }
+                }
+                // Off comes only with the refresh below.
+                if matches!(
+                    &*update.action,
+                    GroupNotificationAction::LimitSharingEnabled { .. }
+                ) {
+                    self.apply_limited(&chat, true, limit_sharing::Source::Live);
                 }
                 // Who may edit the group's info changes at once; the refresh
                 // below confirms it along with everything else.
@@ -5150,6 +5182,7 @@ impl Worker {
 
     async fn on_logged_out(&mut self) {
         self.stop_chat_export().await;
+        self.stop_android_export(ExportError::Cancelled).await;
         self.contact_generation = self.contact_generation.wrapping_add(1);
         self.pending_contacts.clear();
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
@@ -6970,6 +7003,11 @@ impl Worker {
                 if let Some(locked) = chat.locked {
                     let _ = self.archive.set_locked_snapshot(&id, locked);
                 }
+                // Only with the chat's own record: older messages asked for
+                // later carry what the setting was then.
+                if let Some(limited) = chat.limited {
+                    self.apply_limited(&id, limited, limit_sharing::Source::History);
+                }
             }
             if let Some(expiration) = chat.ephemeral_expiration {
                 let _ = self.archive.set_ephemeral(
@@ -8040,6 +8078,7 @@ impl Worker {
                 self.chat_export.allowed = allowed;
                 if !allowed {
                     self.stop_chat_export().await;
+                    self.stop_android_export(ExportError::AppLocked).await;
                 }
             }
             #[cfg(feature = "desktop")]
@@ -8048,7 +8087,27 @@ impl Worker {
                 chat,
                 include_media,
             } => self.begin_chat_export(request, chat, include_media).await,
-            Command::CancelChatExport => self.stop_chat_export().await,
+            Command::CancelChatExport => {
+                self.stop_chat_export().await;
+                self.stop_android_export(ExportError::Cancelled).await;
+            }
+            Command::CountChatExport { request, chat } => self.count_chat_export(request, &chat),
+            Command::StartChatExport {
+                request,
+                chat,
+                include_media,
+                file_name,
+                time_zone,
+            } => {
+                self.start_android_export(request, &chat, include_media, file_name, &time_zone)
+                    .await;
+            }
+            Command::ChatExportCounted { request, result } => {
+                self.emit(Event::ChatExportCounts { request, result });
+            }
+            Command::AndroidExportUpdate { request, update } => {
+                self.android_export_update(request, update);
+            }
             Command::ChatExportTarget {
                 request,
                 include_media,
@@ -9880,6 +9939,7 @@ impl Worker {
                 ephemeral_setting_timestamp,
                 leave_generation,
                 info_locked,
+                limited,
                 admin,
                 subject_generation,
                 settings,
@@ -9921,6 +9981,7 @@ impl Worker {
                     let _ = self.archive.set_group_rights(&chat, info_locked, admin);
                     let _ = self.archive.set_group_settings(&chat, &settings);
                 }
+                self.apply_limited(&chat, limited, limit_sharing::Source::Live);
                 if description_generation
                     >= self.description_generation.get(&chat).copied().unwrap_or(0)
                 {
@@ -16437,6 +16498,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         ephemeral_expiration: conversation.ephemeral_expiration,
         ephemeral_setting_timestamp: conversation.ephemeral_setting_timestamp,
         locked: conversation.locked,
+        limited: limit_sharing::of_history(&conversation),
         last_activity,
         pn_jid: conversation.pn_jid.clone(),
         lid_jid: conversation.lid_jid.clone(),
@@ -20885,6 +20947,7 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: false,
+                limited: false,
                 admin: false,
                 subject_generation: 0,
                 settings: Default::default(),
@@ -20914,6 +20977,7 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: false,
+                limited: false,
                 admin: false,
                 subject_generation: 0,
                 settings: Default::default(),
@@ -20950,6 +21014,7 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: false,
+                limited: false,
                 admin: false,
                 subject_generation: 0,
                 settings: Default::default(),
@@ -20975,6 +21040,7 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 1,
                 info_locked: false,
+                limited: false,
                 admin: false,
                 subject_generation: 0,
                 settings: Default::default(),
@@ -21036,10 +21102,12 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: true,
+                limited: false,
                 admin: true,
                 subject_generation: 0,
                 settings: crate::model::GroupSettings {
                     creation_read: true,
+                    limit_read: true,
                     ..Default::default()
                 },
                 settings_generation: 0,
@@ -21206,10 +21274,12 @@ mod receipt_tests {
                     ephemeral_setting_timestamp: None,
                     leave_generation: 0,
                     info_locked: false,
+                    limited: false,
                     admin: false,
                     subject_generation: 0,
                     settings: crate::model::GroupSettings {
                         creation_read: true,
+                        limit_read: true,
                         ..Default::default()
                     },
                     settings_generation: 0,
@@ -21308,6 +21378,7 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: false,
+                limited: false,
                 admin: false,
                 subject_generation: 0,
                 settings: Default::default(),
@@ -21377,6 +21448,7 @@ mod receipt_tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: false,
+                limited: false,
                 admin: false,
                 subject_generation: 0,
                 settings: Default::default(),
@@ -21554,6 +21626,7 @@ mod receipt_tests {
         assert_eq!(worker.group_info_queue.pop_front().as_deref(), Some(group));
         worker.group_info_requested.clear();
         settings.creation_read = true;
+        settings.limit_read = true;
         worker.archive.set_group_settings(group, &settings).unwrap();
         worker.request_group_info(group, false);
         assert!(worker.group_info_queue.is_empty());
@@ -21789,6 +21862,7 @@ mod receipt_tests {
             ephemeral_setting_timestamp: None,
             leave_generation: 0,
             info_locked: false,
+            limited: false,
             admin: false,
             subject_generation,
             settings: Default::default(),
@@ -28773,6 +28847,7 @@ mod chat_removal_tests {
                 pinned_at: None,
                 muted_until: None,
                 locked: None,
+                limited: None,
                 ephemeral_expiration: None,
                 ephemeral_setting_timestamp: None,
                 last_activity: timestamps.iter().copied().max().unwrap_or(0),

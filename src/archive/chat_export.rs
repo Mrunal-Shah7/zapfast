@@ -3,8 +3,9 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use zip::write::SimpleFileOptions;
 
@@ -19,6 +20,96 @@ pub struct Counts {
     pub files: u64,
     pub missing: u64,
 }
+
+/// What an export would write, by the archive alone: a file that it holds as
+/// downloaded may be gone from the disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportCounts {
+    pub messages: u64,
+    /// Attachments downloaded, and their size as their senders gave it.
+    pub files: u64,
+    pub bytes: u64,
+    /// Attachments not downloaded.
+    pub missing: u64,
+}
+
+/// Why an export ended without a file, for an app that says it in its own words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    Cancelled,
+    /// Another export was started.
+    Replaced,
+    /// The app is locked.
+    AppLocked,
+    ChatLocked,
+    /// Advanced chat privacy is on.
+    ChatLimited,
+    ChatGone,
+    /// Which chats are locked is not known yet.
+    NotReady,
+    OutOfSpace,
+    Other(String),
+}
+
+/// A refusal of the export's own, in the words the desktop shows.
+#[derive(Debug)]
+struct Refusal {
+    reason: ExportError,
+    text: &'static str,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn refuse(reason: ExportError, text: &'static str) -> anyhow::Error {
+    Refusal { reason, text }.into()
+}
+
+/// The reason behind a failed export.
+pub(crate) fn classify(error: &anyhow::Error) -> ExportError {
+    fn full(error: &std::io::Error) -> bool {
+        // Some layers keep only the kind, others only the system's number.
+        error.kind() == std::io::ErrorKind::StorageFull || error.raw_os_error() == Some(28)
+    }
+    for cause in error.chain() {
+        if let Some(refusal) = cause.downcast_ref::<Refusal>() {
+            return refusal.reason.clone();
+        }
+        let io = match cause.downcast_ref::<zip::result::ZipError>() {
+            Some(zip::result::ZipError::Io(error)) => Some(error),
+            _ => cause.downcast_ref::<std::io::Error>(),
+        };
+        if io.is_some_and(full) {
+            return ExportError::OutOfSpace;
+        }
+    }
+    ExportError::Other(error.to_string())
+}
+
+/// What stands at the top of the transcript, and in which times it is written.
+pub(crate) enum Style {
+    /// UTC.
+    Desktop,
+    /// The phone's own time zone.
+    Android { time_zone: jiff::tz::TimeZone },
+}
+
+/// How an export gets on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    /// What there is to write, before the first message. Android's only.
+    Started(ExportCounts),
+    Progress(Counts),
+}
+
+/// How often Android's export says how far it is: its app drops what it cannot
+/// take in, and the last word must not be among that.
+const REPORT_EVERY: Duration = Duration::from_millis(100);
 
 impl Archive {
     /// A separate, verified SQLCipher reader. No migrations or new archive may be created.
@@ -39,41 +130,136 @@ impl Archive {
         cancelled: &AtomicBool,
         progress: impl Fn(Counts),
     ) -> Result<Counts> {
+        self.export_chat_with(
+            chat,
+            target,
+            include_media,
+            cancelled,
+            &Style::Desktop,
+            &mut |report| {
+                if let Report::Progress(counts) = report {
+                    progress(counts);
+                }
+            },
+        )
+    }
+
+    /// What an export of `chat` would find, without looking at its files.
+    pub(crate) fn count_export(&self, chat: &str, cancelled: &AtomicBool) -> Result<ExportCounts> {
+        let upper = self.newest_row(chat)?;
+        let mut query = self
+            .connection
+            .prepare("SELECT content FROM messages WHERE chat = ?1 AND rowid <= ?2")?;
+        let mut rows = query.query(params![chat, upper])?;
+        let mut counts = ExportCounts::default();
+        while let Some(row) = rows.next()? {
+            check_cancelled(cancelled)?;
+            counts.messages += 1;
+            for slot in attachment_slots(&read_content(&row.get::<_, String>(0)?)?) {
+                if slot.path.is_some() {
+                    counts.files += 1;
+                    counts.bytes += slot.size;
+                } else {
+                    counts.missing += 1;
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Messages above it arrived after the export started.
+    fn newest_row(&self, chat: &str) -> Result<i64> {
+        Ok(self.connection.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE chat = ?1",
+            [chat],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// [`Archive::export_chat`] in either style.
+    pub(crate) fn export_chat_with(
+        &self,
+        chat: &str,
+        target: &Path,
+        include_media: bool,
+        cancelled: &AtomicBool,
+        style: &Style,
+        report: &mut dyn FnMut(Report),
+    ) -> Result<Counts> {
         let _snapshot = self.connection.unchecked_transaction()?;
         let known = self
             .chat(chat)?
-            .context("This chat is no longer available")?;
-        ensure!(!known.locked, "Locked chats cannot be exported");
+            .ok_or_else(|| refuse(ExportError::ChatGone, "This chat is no longer available"))?;
+        if known.locked {
+            return Err(refuse(
+                ExportError::ChatLocked,
+                "Locked chats cannot be exported",
+            ));
+        }
+        let found = match style {
+            Style::Desktop => None,
+            Style::Android { .. } => {
+                let found = self.count_export(chat, cancelled)?;
+                report(Report::Started(found));
+                Some(found)
+            }
+        };
         let folder = target.parent().context("Choose an export folder")?;
         let mut transcript = tempfile::NamedTempFile::new_in(folder)?;
         writeln!(transcript, "ZapFast chat export: {}", one_line(&known.name))?;
-        writeln!(
-            transcript,
-            "Times are UTC. Only locally saved messages are included."
-        )?;
-        writeln!(
-            transcript,
-            "No history or attachments were downloaded for this export.\n"
-        )?;
+        match style {
+            Style::Desktop => {
+                writeln!(
+                    transcript,
+                    "Times are UTC. Only locally saved messages are included."
+                )?;
+                writeln!(
+                    transcript,
+                    "No history or attachments were downloaded for this export.\n"
+                )?;
+            }
+            Style::Android { time_zone } => {
+                writeln!(
+                    transcript,
+                    "Times are in the phone's time zone, {}.",
+                    time_zone.iana_name().unwrap_or("UTC")
+                )?;
+                writeln!(transcript, "Only locally saved messages are included.")?;
+                if include_media && found.is_some_and(|found| found.missing > 0) {
+                    writeln!(
+                        transcript,
+                        "Some attachments were not downloaded to this device and are not included."
+                    )?;
+                }
+                writeln!(transcript)?;
+            }
+        }
+        let zone = match style {
+            Style::Desktop => jiff::tz::TimeZone::UTC,
+            Style::Android { time_zone } => time_zone.clone(),
+        };
         let mut bundle = include_media
             .then(|| tempfile::NamedTempFile::new_in(folder))
             .transpose()?;
         let mut zip = bundle
             .as_mut()
             .map(|file| zip::ZipWriter::new(file.as_file_mut()));
-        let upper: i64 = self.connection.query_row(
-            "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE chat = ?1",
-            [chat],
-            |row| row.get(0),
-        )?;
+        let upper = self.newest_row(chat)?;
+        let mut told = Instant::now();
         let mut cursor = (i64::MIN, i64::MIN, i64::MIN);
         let mut counts = Counts::default();
         loop {
             check_cancelled(cancelled)?;
-            ensure!(
-                self.chat(chat)?.is_some_and(|chat| !chat.locked),
-                "This chat is no longer available for export"
-            );
+            let reason = match self.chat(chat)? {
+                None => Some(ExportError::ChatGone),
+                Some(chat) => chat.locked.then_some(ExportError::ChatLocked),
+            };
+            if let Some(reason) = reason {
+                return Err(refuse(
+                    reason,
+                    "This chat is no longer available for export",
+                ));
+            }
             // Match transcript ordering, including the phone's order for timestamp ties.
             // The rowid ceiling excludes messages arriving after the export starts.
             let mut query = self.connection.prepare(
@@ -105,16 +291,14 @@ impl Archive {
             }
             for (rowid, at, order, sender, name, own, json, edited) in rows {
                 check_cancelled(cancelled)?;
-                let content: Content = serde_json::from_str(&json)
-                    .map_err(|_| anyhow::anyhow!("An archived message could not be read"))?;
+                let content = read_content(&json)?;
                 let sender = if own {
                     "You".to_owned()
                 } else {
                     name.filter(|name| !name.is_empty())
                         .unwrap_or_else(|| sender.split('@').next().unwrap_or(&sender).to_owned())
                 };
-                let stamp =
-                    jiff::Timestamp::from_second(at)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+                let stamp = jiff::Timestamp::from_second(at)?.to_zoned_datetime(zone.clone());
                 writeln!(
                     transcript,
                     "{} - {}: {}{}",
@@ -159,8 +343,18 @@ impl Archive {
                 }
                 counts.messages += 1;
                 cursor = (at, order, rowid);
+                // A page of large attachments takes long: by message, not by page.
+                if found.is_some() && told.elapsed() >= REPORT_EVERY {
+                    told = Instant::now();
+                    report(Report::Progress(counts));
+                }
             }
-            progress(counts);
+            if found.is_none() {
+                report(Report::Progress(counts));
+            }
+        }
+        if found.is_some() {
+            report(Report::Progress(counts));
         }
         if let Some(mut zip) = zip.take() {
             transcript.as_file_mut().seek(SeekFrom::Start(0))?;
@@ -187,7 +381,7 @@ impl Archive {
 /// Stops export work when the account-owned cancellation flag has been set.
 pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     if cancelled.load(Ordering::Acquire) {
-        bail!("Export cancelled");
+        return Err(refuse(ExportError::Cancelled, "Export cancelled"));
     }
     Ok(())
 }
@@ -208,6 +402,10 @@ fn copy_cancelled(
         }
         output.write_all(&bytes[..read])?;
     }
+}
+
+fn read_content(json: &str) -> Result<Content> {
+    serde_json::from_str(json).map_err(|_| anyhow::anyhow!("An archived message could not be read"))
 }
 
 /// Keeps transcript headers on one line while leaving message bodies untouched.
@@ -291,9 +489,25 @@ fn readable(content: &Content) -> String {
     }
 }
 
+/// A place for an attachment in a message.
+struct Slot {
+    /// None when it was not downloaded.
+    path: Option<PathBuf>,
+    name: String,
+    /// As its sender gave it; 0 when they did not.
+    size: u64,
+}
+
 /// Lists saved attachment slots and display names, including motion clips and carousel images.
 /// Missing paths remain in the list so the transcript can report unavailable files.
 fn attachments(content: &Content) -> Vec<(Option<PathBuf>, String)> {
+    attachment_slots(content)
+        .into_iter()
+        .map(|slot| (slot.path, slot.name))
+        .collect()
+}
+
+fn attachment_slots(content: &Content) -> Vec<Slot> {
     let mut files = Vec::new();
     if let Some(media) = content.media() {
         let name = match content {
@@ -305,19 +519,31 @@ fn attachments(content: &Content) -> Vec<(Option<PathBuf>, String)> {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "attachment".into()),
         };
-        files.push((media.path.clone(), name));
+        files.push(Slot {
+            path: media.path.clone(),
+            name,
+            size: media.size,
+        });
     }
     match content {
         Content::Image {
             motion: Some(motion),
             ..
-        } => files.push((motion.path.clone(), "motion.mp4".into())),
+        } => files.push(Slot {
+            path: motion.path.clone(),
+            name: "motion.mp4".into(),
+            size: 0,
+        }),
         Content::Interactive {
             card: Some(card), ..
         } => {
             for (index, card) in card.carousel.iter().enumerate() {
                 if let Some(media) = &card.image {
-                    files.push((media.path.clone(), format!("card-{}.jpg", index + 1)));
+                    files.push(Slot {
+                        path: media.path.clone(),
+                        name: format!("card-{}.jpg", index + 1),
+                        size: media.size,
+                    });
                 }
             }
         }
@@ -517,6 +743,239 @@ mod tests {
         );
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    fn android(time_zone: &str) -> Style {
+        Style::Android {
+            time_zone: jiff::tz::TimeZone::get(time_zone).unwrap(),
+        }
+    }
+
+    /// The export's file, and what it said on the way.
+    fn android_export(archive: &Archive, media: bool) -> (Vec<u8>, Vec<Report>, Counts) {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("chat");
+        let mut reports = Vec::new();
+        let counts = archive
+            .export_chat_with(
+                CHAT,
+                &target,
+                media,
+                &AtomicBool::new(false),
+                &android("Asia/Kolkata"),
+                &mut |report| reports.push(report),
+            )
+            .unwrap();
+        (std::fs::read(&target).unwrap(), reports, counts)
+    }
+
+    fn transcript(zip: Vec<u8>) -> String {
+        let mut text = String::new();
+        zip::ZipArchive::new(std::io::Cursor::new(zip))
+            .unwrap()
+            .by_name("_chat.txt")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    #[test]
+    fn android_export_writes_the_phone_zone_and_its_header_lines() {
+        let archive = fixture();
+        let mut row = message(CHAT, "one", 1_735_055_102, false);
+        row.sender_name = Some("Ada".into());
+        row.content = Content::text("hello");
+        archive.insert_message(&row, None).unwrap();
+        archive
+            .insert_message(&document("gone", None, "unavailable.pdf"), None)
+            .unwrap();
+        let (text, _, _) = android_export(&archive, false);
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.starts_with(
+                "ZapFast chat export: Synthetic chat\n\
+                 Times are in the phone's time zone, Asia/Kolkata.\n\
+                 Only locally saved messages are included.\n\n"
+            ),
+            "a text export leaves every attachment out: {text}"
+        );
+        assert!(text.contains("24/12/2024, 21:15:02 - Ada: hello"), "{text}");
+        let (zip, _, counts) = android_export(&archive, true);
+        assert!(transcript(zip).contains(
+            "included.\nSome attachments were not downloaded to this device and are not included.\n\n"
+        ));
+        assert_eq!(counts.missing, 1);
+    }
+
+    #[test]
+    fn android_export_names_no_missing_line_without_gaps() {
+        let archive = fixture();
+        archive
+            .insert_message(&message(CHAT, "one", 100, false), None)
+            .unwrap();
+        let (zip, _, _) = android_export(&archive, true);
+        assert!(!transcript(zip).contains("Some attachments"));
+    }
+
+    /// Everything that holds a file, downloaded or not.
+    fn with_attachments(archive: &Archive, directory: &Path) {
+        let file = directory.join("saved");
+        std::fs::write(&file, b"four").unwrap();
+        let media = |path: Option<&Path>| Media {
+            mime: "image/jpeg".into(),
+            size: 4,
+            width: None,
+            height: None,
+            album: None,
+            path: path.map(Path::to_owned),
+            state: MediaState::Idle,
+        };
+        archive
+            .insert_message(&document("there", Some(file.clone()), "a.pdf"), None)
+            .unwrap();
+        archive
+            .insert_message(&document("away", None, "b.pdf"), None)
+            .unwrap();
+        let mut photo = message(CHAT, "photo", 101, false);
+        photo.content = Content::Image {
+            media: media(Some(&file)),
+            caption: None,
+            motion: Some(crate::model::Motion {
+                path: Some(file.clone()),
+                state: MediaState::Idle,
+            }),
+        };
+        archive.insert_message(&photo, None).unwrap();
+        let card = |path| crate::model::InteractiveCard {
+            image: Some(media(path)),
+            ..Default::default()
+        };
+        let mut cards = message(CHAT, "cards", 102, false);
+        cards.content = Content::Interactive {
+            text: String::new(),
+            card: Some(Box::new(crate::model::InteractiveCard {
+                carousel: vec![card(Some(&file)), card(None)],
+                ..card(Some(&file))
+            })),
+        };
+        archive.insert_message(&cards, None).unwrap();
+    }
+
+    /// The count, the first report and what is written agree.
+    #[test]
+    fn counts_match_what_the_writer_finds() {
+        let archive = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        with_attachments(&archive, directory.path());
+        let found = archive.count_export(CHAT, &AtomicBool::new(false)).unwrap();
+        // A motion photo's clip has no size of its own.
+        let expected = ExportCounts {
+            messages: 4,
+            files: 5,
+            bytes: 16,
+            missing: 2,
+        };
+        assert_eq!(found, expected);
+        let (_, reports, counts) = android_export(&archive, true);
+        assert_eq!(reports.first(), Some(&Report::Started(expected)));
+        assert_eq!(reports.last(), Some(&Report::Progress(counts)));
+        assert_eq!(
+            counts,
+            Counts {
+                messages: 4,
+                files: 5,
+                missing: 2
+            }
+        );
+    }
+
+    #[test]
+    fn android_progress_is_reported_at_most_ten_times_a_second() {
+        let archive = fixture();
+        for index in 0..1000 {
+            archive
+                .insert_message(&message(CHAT, &index.to_string(), 100 + index, true), None)
+                .unwrap();
+        }
+        let started = Instant::now();
+        let (_, reports, _) = android_export(&archive, false);
+        let tenths = started.elapsed().as_millis() / 100;
+        // Besides those: what there is at the start, and the last word.
+        assert!(reports.len() as u128 <= tenths + 2, "{}", reports.len());
+    }
+
+    #[test]
+    fn classify_finds_out_of_space_in_io_zip_and_persist_errors() {
+        let full = || std::io::Error::from_raw_os_error(28);
+        let kind = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+        for error in [
+            anyhow::Error::from(kind()),
+            anyhow::Error::from(zip::result::ZipError::Io(kind())),
+            anyhow::Error::from(kind()).context("An attachment could not be read"),
+        ] {
+            assert_eq!(classify(&error), ExportError::OutOfSpace, "{error:?}");
+        }
+        // The system's number is Unix's.
+        #[cfg(unix)]
+        assert_eq!(classify(&full().into()), ExportError::OutOfSpace);
+        let _ = full;
+        assert_eq!(
+            classify(&std::io::Error::other("broken").into()),
+            ExportError::Other("broken".into())
+        );
+    }
+
+    #[test]
+    fn classify_reads_the_writers_refusals() {
+        let archive = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let why = |chat: &str, cancelled: bool| {
+            let error = archive
+                .export_chat_with(
+                    chat,
+                    &directory.path().join("chat.txt"),
+                    false,
+                    &AtomicBool::new(cancelled),
+                    &android("UTC"),
+                    &mut |_| {},
+                )
+                .unwrap_err();
+            (classify(&error), error.to_string())
+        };
+        archive
+            .insert_message(&message(CHAT, "one", 100, false), None)
+            .unwrap();
+        assert_eq!(
+            why("absent", false),
+            (
+                ExportError::ChatGone,
+                "This chat is no longer available".to_owned()
+            )
+        );
+        assert_eq!(why(CHAT, true).0, ExportError::Cancelled);
+        archive.set_locked(CHAT, true).unwrap();
+        assert_eq!(
+            why(CHAT, false),
+            (
+                ExportError::ChatLocked,
+                "Locked chats cannot be exported".to_owned()
+            )
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    /// The desktop does not read the mark (spec 043, question 1).
+    #[test]
+    fn a_limited_chat_still_exports_on_desktop() {
+        let archive = fixture();
+        archive.set_limited_live(CHAT, true, 1).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("chat.txt");
+        archive
+            .export_chat(CHAT, &target, false, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        assert!(target.exists());
     }
 
     /// The export reader fails closed without a valid key and cannot create or modify an archive.
