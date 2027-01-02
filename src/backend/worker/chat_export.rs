@@ -884,7 +884,25 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_export_leaves_no_file() {
         let (mut worker, events, mut commands, directory) = exporter();
+        // Long enough to be still under way when it is stopped.
+        let words = "words ".repeat(50_000);
+        for index in 0..200 {
+            let mut row =
+                crate::archive::tests::message(CHAT, &format!("long-{index}"), 200 + index, true);
+            row.content = crate::model::Content::text(words.clone());
+            worker.archive.insert_message(&row, None).unwrap();
+        }
         start(&mut worker, 1, CHAT, "a.txt").await;
+        loop {
+            let begun = commands.recv().await.unwrap();
+            if let Command::AndroidExportUpdate {
+                update: ExportUpdate::Started(_),
+                ..
+            } = begun
+            {
+                break;
+            }
+        }
         worker.cancel_android_export_for("another", ExportError::ChatGone);
         worker.stop_android_export(ExportError::Cancelled).await;
         assert_eq!(ends(&events), [(1, Err(ExportError::Cancelled))]);
@@ -894,11 +912,8 @@ mod tests {
             }
         }
         assert!(events.try_recv().is_err());
-        let left = std::fs::read_dir(directory.path().join("export"))
-            .map(|folders| folders.count())
-            .unwrap_or(0);
-        // It may have been done the moment before; the app then deletes it.
-        assert!(left <= 1);
+        let left = std::fs::read_dir(directory.path().join("export")).unwrap();
+        assert_eq!(left.count(), 0);
     }
 
     /// Denied exports never open a picker; stale results cannot replace a newer job.

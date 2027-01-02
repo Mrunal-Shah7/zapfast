@@ -294,6 +294,51 @@ mod tests {
         assert_eq!(limited(&worker), Some(false));
     }
 
+    /// A group's details say it either way; a notice only that it is on.
+    #[tokio::test]
+    async fn a_groups_details_and_notices_set_the_limited_mark() {
+        use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
+        let group = "123-456@g.us";
+        let (mut worker, _events, _inbox, _wa) = worker();
+        worker.archive.ensure_chat(group, "Weekend plans").unwrap();
+        let limited = |worker: &Worker| worker.archive.chat(group).unwrap().unwrap().limited;
+        for on in [true, false] {
+            worker
+                .handle_command(Command::GroupInfo {
+                    chat: group.into(),
+                    name: Some("Weekend plans".into()),
+                    description: String::new(),
+                    description_generation: 0,
+                    request_generation: 0,
+                    participants: vec![PEER.into()],
+                    read_only: false,
+                    ephemeral_expiration: None,
+                    ephemeral_setting_timestamp: None,
+                    leave_generation: 0,
+                    info_locked: false,
+                    limited: on,
+                    admin: false,
+                    subject_generation: 0,
+                    settings: Default::default(),
+                    settings_generation: 0,
+                })
+                .await;
+            assert_eq!(limited(&worker), on);
+        }
+        let update = wa_events::GroupUpdate::builder()
+            .group_jid(group.parse().unwrap())
+            .timestamp(whatsapp_rust::wacore::time::from_secs(100).unwrap())
+            .is_lid_addressing_mode(false)
+            .action(Box::new(
+                GroupNotificationAction::limit_sharing_enabled().build(),
+            ))
+            .build();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::GroupUpdate(update)))
+            .await;
+        assert!(limited(&worker));
+    }
+
     fn conversation(
         own: Option<(bool, Option<i64>)>,
         messages: Vec<wa::Message>,

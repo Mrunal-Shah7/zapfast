@@ -890,6 +890,25 @@ mod tests {
         );
     }
 
+    /// Downloaded once, and gone from the cache since: only the writer finds out.
+    #[test]
+    fn a_downloaded_file_that_is_gone_is_missing_in_the_export_alone() {
+        let archive = fixture();
+        let gone = std::env::temp_dir().join("zapfast-export-gone.pdf");
+        archive
+            .insert_message(&document("gone", Some(gone), "gone.pdf"), None)
+            .unwrap();
+        let (zip, reports, counts) = android_export(&archive, true);
+        assert!(matches!(
+            reports.first(),
+            Some(Report::Started(found)) if (found.files, found.missing) == (1, 0)
+        ));
+        assert_eq!((counts.files, counts.missing), (0, 1));
+        let text = transcript(zip);
+        assert_eq!(text.matches("(attachment unavailable)").count(), 1);
+        assert!(!text.contains("Some attachments were"));
+    }
+
     #[test]
     fn android_progress_is_reported_at_most_ten_times_a_second() {
         let archive = fixture();
