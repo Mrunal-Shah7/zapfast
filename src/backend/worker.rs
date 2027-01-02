@@ -4704,7 +4704,7 @@ impl Worker {
                                     let about = info
                                         .get(&me)
                                         .and_then(|info| info.status.clone())
-                                        .filter(|about| !about.is_empty());
+                                        .filter(|about| !about.trim().is_empty());
                                     let _ = commands.send(Command::MeInfo { about });
                                 }
                                 Err(error) => log::debug!("own info not fetched: {error}"),
@@ -5170,7 +5170,7 @@ impl Worker {
             }
             let mut saved_about = None;
             if let Some(about) = about {
-                match profile.set_status_text(&about).await {
+                match about::set_about(&client, &about).await {
                     Ok(()) => saved_about = Some(about),
                     Err(error) => {
                         let _ = events.send(Event::ProfileAnswer {
