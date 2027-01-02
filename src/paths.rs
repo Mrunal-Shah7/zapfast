@@ -105,6 +105,7 @@ impl AppDirs {
             id: id.clone(),
             state: self.state.join("accounts").join(id.as_str()),
             cache: self.cache.join("accounts").join(id.as_str()),
+            export: None,
         }
     }
 
@@ -115,6 +116,7 @@ impl AppDirs {
             id: AccountId::first(),
             state: self.state.clone(),
             cache: self.cache.clone(),
+            export: None,
         }
     }
 
@@ -310,6 +312,9 @@ pub struct AccountDirs {
     pub id: AccountId,
     pub state: PathBuf,
     pub cache: PathBuf,
+    /// Where an app without a save dialog lets chats be exported to; `None`
+    /// on the desktop, which asks for a place.
+    pub export: Option<PathBuf>,
 }
 
 impl AccountDirs {

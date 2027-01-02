@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use crate::archive::chat_export::{ExportCounts, ExportError};
 use crate::model::{
     Chat, ChatActivity, ChatId, Contact, Gif, GifError, GifPage, Message, PollDraft, StickerPack,
     StorageStats,
@@ -391,6 +392,31 @@ pub enum Command {
         include_media: bool,
     },
     CancelChatExport,
+    /// What an export of `chat` would find; answered by
+    /// [`Event::ChatExportCounts`].
+    CountChatExport {
+        request: u64,
+        chat: ChatId,
+    },
+    /// Exports `chat` into the folder the app gave for it
+    /// (`AccountDirs::export`), as `{request}/{file_name}`, with its times in
+    /// `time_zone`. Any other export ends. Told by
+    /// [`Event::ChatExportUpdate`].
+    StartChatExport {
+        request: u64,
+        chat: ChatId,
+        include_media: bool,
+        file_name: String,
+        time_zone: String,
+    },
+    ChatExportCounted {
+        request: u64,
+        result: Result<ExportCounts, ExportError>,
+    },
+    AndroidExportUpdate {
+        request: u64,
+        update: ExportUpdate,
+    },
     ChatExportTarget {
         request: u64,
         include_media: bool,
@@ -1462,6 +1488,8 @@ pub enum Command {
         leave_generation: u64,
         /// Whether only admins may edit the group's name and photo.
         info_locked: bool,
+        /// Advanced chat privacy, which keeps the group from being exported.
+        limited: bool,
         /// Whether we are an admin of the group.
         admin: bool,
         /// The chat's rename generation when this metadata was asked for. A
@@ -1545,6 +1573,22 @@ pub enum SaveFailure {
     Offline,
     /// WhatsApp did not take it.
     Refused,
+}
+
+/// How an export that [`Command::StartChatExport`] began gets on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportUpdate {
+    Started(ExportCounts),
+    Progress(crate::archive::chat_export::Counts),
+    Finished(Result<ExportDone, ExportError>),
+}
+
+/// A finished export's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportDone {
+    pub path: PathBuf,
+    pub counts: crate::archive::chat_export::Counts,
+    pub bytes: u64,
 }
 
 #[derive(Debug)]
@@ -1717,6 +1761,15 @@ pub enum Event {
     ChatExportFinished {
         request: u64,
         result: Result<Option<(PathBuf, crate::archive::chat_export::Counts)>, String>,
+    },
+    /// The answer to [`Command::CountChatExport`].
+    ChatExportCounts {
+        request: u64,
+        result: Result<ExportCounts, ExportError>,
+    },
+    ChatExportUpdate {
+        request: u64,
+        update: ExportUpdate,
     },
     /// The account's media cache as measured, `None` when it could not be
     /// read. `cleared` says the cache was just emptied, so files the

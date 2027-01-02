@@ -308,6 +308,9 @@ pub struct Chat {
     pub group_settings: Option<GroupSettings>,
     /// Hidden while WhatsApp chat lock is enabled on the phone.
     pub locked: bool,
+    /// Someone in the chat turned on WhatsApp's Advanced chat privacy, which
+    /// stops WhatsApp's apps from exporting it. The desktop does not read it.
+    pub limited: bool,
     /// Disappearing-message duration in seconds. `Some(0)` is the timer
     /// WhatsApp turned off, which is not the same as never having heard about
     /// it: `None` means nobody has said.
@@ -381,6 +384,10 @@ pub struct GroupSettings {
     /// The metadata was asked for both. Not every group names them, and one
     /// that does not is not asked again.
     pub creation_read: bool,
+    /// Whether its details have said if Advanced chat privacy is on: archives
+    /// from before that ask once more.
+    #[serde(default)]
+    pub limit_read: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -444,6 +451,7 @@ impl Chat {
             admin: false,
             group_settings: None,
             locked: false,
+            limited: false,
             ephemeral_expiration: None,
             labels: Vec::new(),
             notification_sound: None,

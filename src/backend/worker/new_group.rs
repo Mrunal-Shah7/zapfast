@@ -461,6 +461,7 @@ mod tests {
                     read_only: false,
                     settings: crate::model::GroupSettings {
                         creation_read: true,
+                        limit_read: true,
                         ..Default::default()
                     },
                     created_at: 1_700_000_000,

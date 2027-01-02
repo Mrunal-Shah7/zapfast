@@ -456,6 +456,7 @@ pub(super) fn settings_of(
             .or(metadata.creator.as_ref())
             .map(|jid| new_group::canonical_jid(jid, lids)),
         creation_read: true,
+        limit_read: true,
         ..GroupSettings::default()
     };
     for participant in &metadata.participants {
@@ -630,6 +631,7 @@ mod tests {
                 created_at: None,
                 creator: None,
                 creation_read: true,
+                limit_read: true,
             }
         );
         // Unsaid modes are WhatsApp's default: admins only.
@@ -856,6 +858,7 @@ mod tests {
                 ephemeral_setting_timestamp: None,
                 leave_generation: 0,
                 info_locked: true,
+                limited: false,
                 admin: true,
                 subject_generation: 0,
                 settings: GroupSettings::default(),
