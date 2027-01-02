@@ -1145,6 +1145,7 @@ pub async fn run(
         handle: None,
         call: None,
         phone_only_calls: Vec::new(),
+        calls_ring: true,
         call_devices: crate::calls::DeviceList::default(),
         wa_sender,
         me_pn: None,
@@ -1977,6 +1978,8 @@ struct Worker {
     /// (`calls::GROUP_CALLS_ENABLED`): kept only so each is filed in its group as it ends, as a
     /// call that rang here and was answered elsewhere or missed is. Oldest first, a few at most.
     phone_only_calls: Vec<crate::calls::Call>,
+    /// Whether incoming calls ring here at all ([`Command::SetCallRinging`]).
+    calls_ring: bool,
     /// The devices the call screen was last handed, kept so a device that goes away can be named
     /// by the description the user saw in the picker rather than by its node name.
     call_devices: crate::calls::DeviceList,
@@ -7868,6 +7871,7 @@ impl Worker {
             Command::DeclineCall => self.decline_call().await,
             Command::HangupCall => self.hangup_call().await,
             Command::SetCallMuted(muted) => self.set_call_muted(muted).await,
+            Command::SetCallRinging(rings) => self.calls_ring = rings,
             Command::SetCallCamera(on) => self.set_call_camera(on).await,
             Command::SetCallMicrophone(device) => self.set_call_microphone(device),
             Command::SetCallSpeaker(device) => self.set_call_speaker(device),
@@ -22401,6 +22405,7 @@ mod receipt_tests {
             handle: None,
             call: None,
             phone_only_calls: Vec::new(),
+            calls_ring: true,
             call_devices: crate::calls::DeviceList::default(),
             wa_sender,
             me_pn: Some(ME.to_owned()),

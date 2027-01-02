@@ -27,6 +27,7 @@ use rodio::buffer::SamplesBuffer;
 pub mod chain;
 pub mod dump;
 pub mod echo;
+pub mod seam;
 
 pub use echo::FarEnd;
 
@@ -565,6 +566,8 @@ pub struct AudioInput {
     /// behind the engine's channel, from a reader that was restarted, and how it sees that a mute
     /// restarts nothing at all.
     pub opens: Arc<AtomicUsize>,
+    /// The app's seam, when the microphone is the app's and no device is open.
+    seam: Option<seam::Registration>,
 }
 
 impl AudioInput {
@@ -573,6 +576,16 @@ impl AudioInput {
         target: Option<String>,
         far_end: &FarEnd,
     ) -> (Self, async_channel::Receiver<Vec<i16>>) {
+        if let Some(seam) = seam::installed() {
+            let (end, rx) = seam.input();
+            let input = Self {
+                swap: None,
+                fell_back: async_channel::bounded(1).1,
+                opens: Arc::default(),
+                seam: Some(end),
+            };
+            return (input, rx);
+        }
         let (out, rx) = async_channel::bounded::<Vec<i16>>(4);
         // Unbounded so a device the user picks while the pump is busy is never dropped: a capacity
         // of one would silently discard the newer selection when two arrive before the pump reads
@@ -596,6 +609,7 @@ impl AudioInput {
                 swap: Some(swap),
                 fell_back,
                 opens,
+                seam: None,
             },
             rx,
         )
@@ -610,6 +624,7 @@ impl AudioInput {
 
     /// Stops the reader: dropping the swap sender is the pump's stop signal.
     pub fn stop(&mut self) {
+        self.seam = None;
         self.swap = None;
     }
 }
@@ -883,6 +898,8 @@ pub struct AudioOutput {
     pub restarts: Arc<AtomicUsize>,
     /// When the current grace window closes, if one is open.
     relink: Arc<Mutex<Option<Instant>>>,
+    /// The app's seam, when the speaker is the app's and no device is open.
+    seam: Option<seam::Registration>,
 }
 
 impl AudioOutput {
@@ -892,6 +909,19 @@ impl AudioOutput {
         target: Option<String>,
         far_end: &FarEnd,
     ) -> (Self, async_channel::Sender<Vec<i16>>) {
+        if let Some(seam) = seam::installed() {
+            let (end, tx) = seam.output();
+            let output = Self {
+                swap: None,
+                fell_back: async_channel::bounded(1).1,
+                opens: Arc::default(),
+                stalls: Arc::default(),
+                restarts: Arc::default(),
+                relink: Arc::default(),
+                seam: Some(end),
+            };
+            return (output, tx);
+        }
         let (tx, rx) = async_channel::bounded::<Vec<i16>>(SPEAKER_QUEUE);
         // Unbounded for the same reason the microphone's is: a newer device selection must not be
         // dropped because the previous one has not been read yet.
@@ -922,6 +952,7 @@ impl AudioOutput {
                 stalls,
                 restarts,
                 relink,
+                seam: None,
             },
             tx,
         )
@@ -963,6 +994,7 @@ impl AudioOutput {
 
     /// Stops the writer: dropping the swap sender is the pump's stop signal.
     pub fn stop(&mut self) {
+        self.seam = None;
         self.swap = None;
     }
 }

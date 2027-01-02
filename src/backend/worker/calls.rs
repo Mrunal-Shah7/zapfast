@@ -11,7 +11,7 @@
 //! gave. Nothing is inferred from the button that was pressed.
 
 use super::*;
-use crate::calls::{self, Call, CallUpdate, VideoTick};
+use crate::calls::{self, Call, CallRefusal, CallUpdate, VideoTick};
 use whatsapp_rust::types::call::IncomingCall;
 use whatsapp_rust::voip::{CallEvent, KeyframeUrgency};
 
@@ -237,7 +237,7 @@ impl Worker {
                 log::warn!("[CALL] refusing to start a group call: group calls are off");
                 let mut placing = CallUpdate::placing(generation, chat.to_string(), video);
                 placing.group = Some(calls::GroupCall::default());
-                self.emit_call(placing.not_placed());
+                self.refuse_call(placing, CallRefusal::NotOneToOne, None);
                 return;
             }
             self.start_group_call(chat, video, generation, cancel).await;
@@ -245,26 +245,24 @@ impl Worker {
         }
         let placing = CallUpdate::placing(generation, chat.to_string(), video);
         if self.blocklist.contains(&self.canonical_str(&chat)) {
-            self.emit(Event::Error("Unblock this contact to call them.".into()));
-            self.emit_call(placing.not_placed());
+            let words = "Unblock this contact to call them.".to_owned();
+            self.refuse_call(placing, CallRefusal::Blocked, Some(words));
             return;
         }
         if self.call_busy() {
-            self.emit_call(placing.not_placed());
+            self.refuse_call(placing, CallRefusal::Busy, None);
             return;
         }
         if !callable_chat(&chat) {
             log::warn!("[CALL] refusing a call to a chat that is neither a person nor a group");
-            self.emit(Event::Error("Calls are one to one only".to_owned()));
-            self.emit_call(placing.not_placed());
+            let words = "Calls are one to one only".to_owned();
+            self.refuse_call(placing, CallRefusal::NotOneToOne, Some(words));
             return;
         }
         let Some(client) = self.client.clone() else {
             log::warn!("[CALL] cannot start a call: WhatsApp is not connected");
-            self.emit(Event::Error(
-                "ZapFast is not connected to WhatsApp".to_owned(),
-            ));
-            self.emit_call(placing.not_placed());
+            let words = "ZapFast is not connected to WhatsApp".to_owned();
+            self.refuse_call(placing, CallRefusal::NotConnected, Some(words));
             return;
         };
         // A call opens on the system's default devices; the call screen's pickers move it to
@@ -305,12 +303,29 @@ impl Worker {
             }
             Err(error) => {
                 log::error!("[CALL] could not start the call: {error}");
-                self.emit(Event::Error(format!(
-                    "The call could not be started: {error}"
-                )));
-                self.emit_call(placing.not_placed());
+                let words = format!("The call could not be started: {error}");
+                self.refuse_call(placing, CallRefusal::Failed, Some(words));
             }
         }
+    }
+
+    /// Ends the call the window drew as `placing`. The app is told `refusal` and has words of its
+    /// own; the desktop shows `words`.
+    #[cfg_attr(feature = "desktop", allow(unused_variables))]
+    fn refuse_call(&mut self, placing: CallUpdate, refusal: CallRefusal, words: Option<String>) {
+        #[cfg(not(feature = "desktop"))]
+        {
+            drop(words);
+            self.emit(Event::CallRefused {
+                generation: placing.generation,
+                refusal,
+            });
+        }
+        #[cfg(feature = "desktop")]
+        if let Some(words) = words {
+            self.emit(Event::Error(words));
+        }
+        self.emit_call(placing.not_placed());
     }
 
     /// Starts a call in the group `chat`, which the window is already showing as placing under
@@ -504,6 +519,8 @@ impl Worker {
                     Err(error) => {
                         log::error!("[CALL] could not answer the call: {error}");
                         let update = runtime.call.abandon(&client).await;
+                        // The app sees the call fail, and says so itself.
+                        #[cfg(feature = "desktop")]
                         self.emit(Event::Error(format!(
                             "The call could not be answered: {error}"
                         )));
@@ -769,12 +786,12 @@ impl Worker {
         if !calls::is_offer(action) {
             return;
         }
-        // A group call this device cannot join yet rings on the phone alone. Nothing goes back to
-        // WhatsApp, not even while another call is up here, since a refusal could stop the phone
-        // ringing; the window only says who is calling and to answer there.
+        // A call this device does not take rings on the phone alone. Nothing goes back to WhatsApp,
+        // not even while another call is up here, since a refusal could stop the phone ringing; the
+        // window only says who is calling and to answer there.
         let group = calls::offer_is_group(incoming);
-        if group && !calls::group_calls_enabled() {
-            self.ring_on_phone_only(incoming);
+        if let Some(why) = self.not_rung_here(group, calls::offer_is_video(action)) {
+            self.ring_on_phone_only(incoming, group, why);
             return;
         }
         if self.call_busy() {
@@ -838,23 +855,36 @@ impl Worker {
         }
     }
 
-    /// Keeps a group call's offer that only the phone can answer while group calls are off, and
+    /// Why an offer rings on the phone alone, in a word for the log; `None` when it may ring here.
+    fn not_rung_here(&mut self, group: bool, video: bool) -> Option<&'static str> {
+        if !self.calls_ring {
+            Some("ringing_off")
+        } else if group && !calls::group_calls_enabled() {
+            Some("group")
+        } else if video && !group && !calls::VIDEO_CALLS_RING_HERE {
+            Some("video")
+        } else if calls::BUSY_RINGS_ON_PHONE_ONLY && self.call_busy() {
+            Some("busy")
+        } else {
+            None
+        }
+    }
+
+    /// Keeps an offer that only the phone can answer, and
     /// tells the window, which says who is calling and to answer on the phone. The call is not
     /// this worker's call: it takes no devices, never rings here, and leaves the worker free for
-    /// another. It is filed in its group as it ends, as a call that rang here would be.
-    fn ring_on_phone_only(&mut self, incoming: &IncomingCall) {
-        let chat = self.offer_chat(incoming, true);
-        // An offer naming something other than a group is no group's call to tell anyone about.
-        if !rings_in(&chat, true) {
-            log::warn!("[CALL] ignored a group offer from a chat that cannot be called");
+    /// another. It is filed in its chat as it ends, as a call that rang here would be.
+    fn ring_on_phone_only(&mut self, incoming: &IncomingCall, group: bool, why: &str) {
+        let chat = self.offer_chat(incoming, group);
+        // A group's offer naming something other than a group is no group's call to tell anyone
+        // about, and neither is a broadcast's.
+        if !rings_in(&chat, group) {
+            log::warn!("[CALL] ignored an offer from a chat that cannot be called group={group}");
             return;
         }
         let video = calls::offer_is_video(&incoming.action);
         let call = Call::ringing(chat, Box::new(incoming.clone()), video);
-        log::info!(
-            "[CALL] a group call rings on the phone only, group calls are off call_id={}",
-            call.call_id()
-        );
+        log::info!("[CALL] a call rings on the phone only: {why}");
         let update = self.canonical_call(call.update());
         if self.phone_only_calls.len() >= MAX_PHONE_ONLY_CALLS {
             self.phone_only_calls.remove(0);
@@ -863,14 +893,14 @@ impl Worker {
         self.emit(Event::PhoneOnlyCall(Box::new(update)));
     }
 
-    /// Where the call `call_id` is among the group calls ringing on the phone only.
+    /// Where the call `call_id` is among the calls ringing on the phone only.
     fn phone_only_call(&self, call_id: &str) -> Option<usize> {
         self.phone_only_calls
             .iter()
             .position(|call| call.call_id() == call_id)
     }
 
-    /// A group call ringing on the phone only moved on: once it is over it is filed in its group
+    /// A call ringing on the phone only moved on: once it is over it is filed in its chat
     /// and the window takes back its word about it.
     fn phone_only_changed(&mut self, index: usize, update: CallUpdate) {
         if update.phase.is_live() {
@@ -1401,6 +1431,10 @@ pub(super) fn missed_call_stub(stub: wa::web_message_info::StubType) -> Option<C
 /// runs on a blocking thread rather than on the async loop, where a slow device would hold up
 /// message handling and the call's own events.
 async fn discover_devices() -> calls::DeviceList {
+    // The app has them, and lists and chooses them itself.
+    if crate::call_audio::seam::installed().is_some() {
+        return calls::DeviceList::default();
+    }
     tokio::task::spawn_blocking(calls::devices)
         .await
         .unwrap_or_default()
@@ -1631,6 +1665,189 @@ mod tests {
             event,
             Event::PhoneOnlyCall(update) if !update.phase.is_live()
         )));
+    }
+
+    fn told_phone_only(events: &std::sync::mpsc::Receiver<Event>) -> (usize, usize) {
+        let events: Vec<Event> = events.try_iter().collect();
+        let count = |wanted: fn(&Event) -> bool| events.iter().filter(|e| wanted(e)).count();
+        (
+            count(|event| matches!(event, Event::Call(_))),
+            count(|event| matches!(event, Event::PhoneOnlyCall(_))),
+        )
+    }
+
+    /// Turned off here, a call rings on the phone, and turned on again it rings here.
+    #[tokio::test]
+    async fn ringing_off_sends_offers_to_the_phone() {
+        use crate::calls::test_offers::direct_offer;
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.calls_ring = false;
+        worker.call_signaling(&direct_offer("A", false)).await;
+        assert!(worker.call.is_none(), "no call slot is taken");
+        assert_eq!(told_phone_only(&events), (0, 1));
+        worker.calls_ring = true;
+        worker.call_signaling(&direct_offer("B", false)).await;
+        assert!(worker.call.is_some());
+        assert_eq!(told_phone_only(&events), (1, 0));
+    }
+
+    /// It is filed in its own chat as it ends, and the window takes its word back.
+    #[tokio::test]
+    async fn a_phone_only_call_is_logged_as_it_ends_with_a_phone_only_event() {
+        use crate::calls::test_offers::direct_offer;
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.calls_ring = false;
+        worker.call_signaling(&direct_offer("A", false)).await;
+        assert!(worker.call_resolved("A", None));
+        let told: Vec<Event> = events.try_iter().collect();
+        assert!(told.iter().any(|event| matches!(
+            event,
+            Event::PhoneOnlyCall(update) if !update.phase.is_live()
+        )));
+        let filed = worker.archive.call_log(10).unwrap();
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].chat, "15550002222@s.whatsapp.net");
+        assert!(matches!(
+            filed[0].content,
+            Content::Call {
+                group: false,
+                status: calls::CallOutcome::Missed,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    #[tokio::test]
+    async fn a_video_offer_rings_on_the_phone_only_in_core() {
+        use crate::calls::test_offers::direct_offer;
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.call_signaling(&direct_offer("A", true)).await;
+        assert!(worker.call.is_none());
+        assert_eq!(told_phone_only(&events), (0, 1));
+    }
+
+    #[cfg(not(feature = "desktop"))]
+    #[tokio::test]
+    async fn group_offers_ring_on_the_phone_only_in_core() {
+        use crate::calls::test_offers::{group_offer, member};
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker
+            .call_signaling(&group_offer(vec![member("200000000000001", true)]))
+            .await;
+        assert!(worker.call.is_none());
+        assert_eq!(told_phone_only(&events), (0, 1));
+    }
+
+    /// The call that is up is not touched by the one that goes on ringing on the phone.
+    #[cfg(not(feature = "desktop"))]
+    #[tokio::test]
+    async fn a_second_offer_rings_on_the_phone_only_in_core() {
+        use crate::calls::test_offers::direct_offer;
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.call_signaling(&direct_offer("A", false)).await;
+        worker.call_signaling(&direct_offer("B", false)).await;
+        assert_eq!(told_phone_only(&events), (1, 1));
+        assert_eq!(worker.call.as_ref().unwrap().call.call_id(), "A");
+        assert_eq!(worker.phone_only_calls.len(), 1);
+    }
+
+    /// Each refusal is told by its kind with the call's own number, before its end.
+    #[cfg(not(feature = "desktop"))]
+    #[tokio::test]
+    async fn each_refusal_is_typed_with_its_generation() {
+        use crate::calls::test_offers::{GROUP, direct_offer};
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.client = None;
+        let person = "15550002222@s.whatsapp.net";
+        let refused = async |worker: &mut Worker, chat: &str, generation: u64| {
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            worker
+                .start_call(chat.to_owned(), false, generation, cancel)
+                .await;
+            let told: Vec<Event> = events.try_iter().collect();
+            assert!(!told.iter().any(|event| matches!(event, Event::Error(_))));
+            let at = told
+                .iter()
+                .position(|event| matches!(event, Event::CallRefused { .. }))
+                .expect("it is told");
+            if worker.privacy_ready {
+                assert!(told[at..].iter().any(|event| matches!(
+                    event,
+                    Event::Call(update) if update.generation == generation
+                )));
+            }
+            match &told[at] {
+                Event::CallRefused {
+                    generation: of,
+                    refusal,
+                } => {
+                    assert_eq!(*of, generation);
+                    *refusal
+                }
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(
+            refused(&mut worker, person, 1).await,
+            CallRefusal::NotConnected
+        );
+        assert_eq!(
+            refused(&mut worker, GROUP, 2).await,
+            CallRefusal::NotOneToOne
+        );
+        assert_eq!(
+            refused(&mut worker, "status@broadcast", 3).await,
+            CallRefusal::NotOneToOne
+        );
+        worker.blocklist.ids = Some([person.to_owned()].into());
+        assert_eq!(refused(&mut worker, person, 4).await, CallRefusal::Blocked);
+        // Also while the locks are not known yet and the call's end is held back.
+        worker.privacy_ready = false;
+        assert_eq!(refused(&mut worker, person, 5).await, CallRefusal::Blocked);
+        worker.privacy_ready = true;
+        worker.blocklist.ids = None;
+        worker.call_signaling(&direct_offer("A", false)).await;
+        assert_eq!(refused(&mut worker, person, 6).await, CallRefusal::Busy);
+    }
+
+    /// The desktop has words for each instead, and refuses a second call to the caller.
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn the_desktop_keeps_its_error_texts() {
+        use crate::calls::test_offers::direct_offer;
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.client = None;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        worker
+            .start_call("15550002222@s.whatsapp.net".to_owned(), false, 1, cancel)
+            .await;
+        // All of it: the refused call's own end comes after the words.
+        let told: Vec<Event> = events.try_iter().collect();
+        assert!(told.iter().any(|event| matches!(
+            event,
+            Event::Error(words) if words == "ZapFast is not connected to WhatsApp"
+        )));
+        worker.call_signaling(&direct_offer("A", false)).await;
+        worker.call_signaling(&direct_offer("B", true)).await;
+        assert!(worker.phone_only_calls.is_empty());
+        assert_eq!(told_phone_only(&events), (1, 0));
+    }
+
+    /// With the app's seam installed no device is listed, whatever a call does.
+    #[tokio::test]
+    async fn seam_opens_no_device_when_placing_ringing_answering_or_reconciling() {
+        use crate::calls::test_offers::direct_offer;
+        let _here = crate::call_audio::seam::tests::Here::install();
+        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
+        assert_eq!(discover_devices().await, calls::DeviceList::default());
+        worker.call_signaling(&direct_offer("A", false)).await;
+        worker.reconcile_call().await;
+        assert_eq!(worker.call_devices, calls::DeviceList::default());
+        assert_eq!(
+            calls::missing_audio_device_off_thread(Some("x".to_owned()), None).await,
+            None
+        );
     }
 
     /// With group calls off, a group call or a call link cannot be started here even if asked:

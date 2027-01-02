@@ -31,6 +31,8 @@ const MAX_GAIN_DB: f32 = 20.0;
 /// What the chain runs.
 #[derive(Clone, Debug)]
 pub struct ChainSettings {
+    /// Off when the phone cancels the echo itself; the high-pass filter always runs.
+    pub echo_canceller: bool,
     pub aec3: EchoCanceller3Config,
     pub noise_suppression: bool,
     pub gain_control: bool,
@@ -41,6 +43,7 @@ impl ChainSettings {
     /// the measurements), noise suppression and level control.
     pub fn call() -> Self {
         Self {
+            echo_canceller: true,
             aec3: tuned(),
             noise_suppression: true,
             gain_control: true,
@@ -50,6 +53,7 @@ impl ChainSettings {
     /// AEC3's stock configuration, as sonora's pipeline runs it.
     pub fn stock() -> Self {
         Self {
+            echo_canceller: true,
             aec3: EchoCanceller3Config::default(),
             noise_suppression: true,
             gain_control: true,
@@ -220,6 +224,7 @@ pub fn apply_setting(
 
 /// The chain's state: one call's microphone stream.
 pub struct Chain {
+    echo_canceller: bool,
     high_pass: sonora::high_pass_filter::HighPassFilter,
     processor: BlockProcessor,
     render_blocker: FrameBlocker,
@@ -267,6 +272,7 @@ impl Chain {
                 .build()
         });
         Self {
+            echo_canceller: settings.echo_canceller,
             high_pass: sonora::high_pass_filter::HighPassFilter::new(RATE as i32, 1),
             processor: BlockProcessor::new(&aec3, RATE as usize, 1, 1),
             render_blocker: FrameBlocker::new(1, 1),
@@ -282,6 +288,9 @@ impl Chain {
 
     /// One chunk of what the speaker played.
     pub fn render(&mut self, chunk: &[f32]) {
+        if !self.echo_canceller {
+            return;
+        }
         let mut scaled = [0.0_f32; CHUNK];
         for (to, from) in scaled.iter_mut().zip(chunk) {
             *to = from * SCALE;
@@ -308,6 +317,24 @@ impl Chain {
             *to = from * SCALE;
         }
         self.high_pass.process_channels(&mut self.capture);
+        if self.echo_canceller {
+            self.cancel(chunk, saturated);
+        } else {
+            for (to, from) in chunk.iter_mut().zip(&self.capture[0]) {
+                *to = from / SCALE;
+            }
+        }
+        if let Some(post) = &mut self.post
+            && post
+                .process_capture_f32(&[&chunk[..]], &mut [&mut self.scratch[..]])
+                .is_ok()
+        {
+            chunk.copy_from_slice(&self.scratch);
+        }
+    }
+
+    /// Runs the filtered capture through AEC3, into `chunk`.
+    fn cancel(&mut self, chunk: &mut [f32], saturated: bool) {
         for index in 0..2 {
             let half = &self.capture[0][index * HALF..(index + 1) * HALF];
             self.capture_blocker
@@ -328,13 +355,6 @@ impl Chain {
             self.processor
                 .process_capture(false, saturated, None, &mut self.block);
             self.output_framer.insert_block(&self.block);
-        }
-        if let Some(post) = &mut self.post
-            && post
-                .process_capture_f32(&[&chunk[..]], &mut [&mut self.scratch[..]])
-                .is_ok()
-        {
-            chunk.copy_from_slice(&self.scratch);
         }
     }
 
