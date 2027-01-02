@@ -4329,7 +4329,12 @@ impl App {
             | Event::DefaultTimerSaved { .. }
             | Event::DefaultTimerFailed { .. }
             | Event::ChatExportCounts { .. }
-            | Event::ChatExportUpdate { .. } => {}
+            | Event::ChatExportUpdate { .. }
+            | Event::LocalData(_)
+            | Event::OtherNumber
+            | Event::ProfileAnswer { .. }
+            | Event::UnlinkAnswer { .. }
+            | Event::PhoneKeepsArchived(_) => {}
             Event::Avatar { id, full, path } => {
                 // A changed picture arrives under the file name of the one it
                 // replaces, which egui would otherwise keep showing.
@@ -5863,6 +5868,10 @@ impl App {
             }
             Refusal::Invalid => {
                 crate::i18n::gettext(self.locale, "Contact not sent: it has no name or number.")
+            }
+            // Only a core without this window keeps chats after a logout.
+            Refusal::Unlinked => {
+                crate::i18n::gettext(self.locale, "This conversation is read-only in ZapFast")
             }
         };
         self.toast_error(message.into_owned());

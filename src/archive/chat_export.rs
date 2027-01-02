@@ -246,6 +246,11 @@ impl Archive {
             .map(|file| zip::ZipWriter::new(file.as_file_mut()));
         let upper = self.newest_row(chat)?;
         let mut told = Instant::now();
+        let contacts: std::collections::HashMap<_, _> = self
+            .contacts()?
+            .into_iter()
+            .map(|contact| (contact.id.clone(), contact))
+            .collect();
         let mut cursor = (i64::MIN, i64::MIN, i64::MIN);
         let mut counts = Counts::default();
         loop {
@@ -295,7 +300,13 @@ impl Archive {
                 let sender = if own {
                     "You".to_owned()
                 } else {
-                    name.filter(|name| !name.is_empty())
+                    // As the reader saved them, else as they call themselves:
+                    // one person has one name all through the file.
+                    let contact = contacts.get(&sender);
+                    contact
+                        .and_then(|contact| contact.full_name.clone())
+                        .or(name.filter(|name| !name.is_empty()))
+                        .or_else(|| contact.and_then(|contact| contact.push_name.clone()))
                         .unwrap_or_else(|| sender.split('@').next().unwrap_or(&sender).to_owned())
                 };
                 let stamp = jiff::Timestamp::from_second(at)?.to_zoned_datetime(zone.clone());
@@ -616,6 +627,51 @@ mod tests {
         assert!(text.contains("Áda Fixture"));
         assert!(!text.contains("synthetic secret keys"));
         assert!(!text.contains("must stay out"));
+    }
+
+    /// One person has one name all through the file, whatever each message
+    /// brought along.
+    #[test]
+    fn senders_have_the_name_they_were_saved_under() {
+        let archive = fixture();
+        for (index, (sender, name)) in [
+            ("1@s.whatsapp.net", None),
+            ("1@s.whatsapp.net", Some("ada_94")),
+            ("2@s.whatsapp.net", Some("grace")),
+            ("2@s.whatsapp.net", None),
+            ("3@s.whatsapp.net", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = message(CHAT, &format!("row-{index}"), 100 + index as i64, false);
+            row.sender = sender.to_owned();
+            row.sender_name = name.map(str::to_owned);
+            archive.insert_message(&row, None).unwrap();
+        }
+        for (id, full_name, push_name) in [
+            ("1@s.whatsapp.net", Some("Ada Lovelace"), Some("ada_94")),
+            ("2@s.whatsapp.net", None, Some("grace")),
+        ] {
+            archive
+                .upsert_contact(&crate::model::Contact {
+                    id: id.to_owned(),
+                    full_name: full_name.map(str::to_owned),
+                    push_name: push_name.map(str::to_owned),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("chat.txt");
+        archive
+            .export_chat(CHAT, &target, false, &AtomicBool::new(false), |_| {})
+            .unwrap();
+        let text = std::fs::read_to_string(target).unwrap();
+        let count = |name: &str| text.matches(&format!(" - {name}: ")).count();
+        assert_eq!(count("Ada Lovelace"), 2);
+        assert_eq!(count("grace"), 2);
+        assert_eq!(count("3"), 1);
     }
 
     /// ZIP export assigns distinct safe names and reports unavailable attachment slots.
